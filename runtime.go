@@ -188,6 +188,9 @@ func (rt *Runtime) Dispatch(ctx context.Context, d Dispatch) (DispatchResult, er
 	if err := d.Message.Validate(); err != nil {
 		return DispatchResult{}, err
 	}
+	if err := d.ExecutionBudget.Validate(); err != nil {
+		return DispatchResult{}, err
+	}
 
 	key := SessionKey{Agent: d.Agent, Instance: d.Instance, Session: d.Session}
 	if key.Session == "" {
@@ -235,12 +238,13 @@ func (rt *Runtime) Dispatch(ctx context.Context, d Dispatch) (DispatchResult, er
 	}
 
 	submission := Submission{
-		ID:             submissionID,
-		SessionKey:     key,
-		ConversationID: conv.ID,
-		Status:         StatusQueued,
-		Input:          d.Message,
-		CreatedAt:      time.Now(),
+		ID:              submissionID,
+		SessionKey:      key,
+		ConversationID:  conv.ID,
+		Status:          StatusQueued,
+		Input:           d.Message,
+		ExecutionBudget: d.ExecutionBudget,
+		CreatedAt:       time.Now(),
 	}
 	if d.Parent != nil {
 		submission.ParentSubmissionID = d.Parent.SubmissionID

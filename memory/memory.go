@@ -99,7 +99,7 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.subs[sub.ID]; ok {
-		if !sameInput(existing.Input, sub.Input) {
+		if !sameInput(existing.Input, sub.Input) || !sameBudget(existing.ExecutionBudget, sub.ExecutionBudget) {
 			return harness.Submission{}, harness.ErrDispatchConflict
 		}
 		return existing, nil
@@ -110,6 +110,18 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 }
 
 func sameInput(a, b harness.DispatchMessage) bool {
+	aj, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bj, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(aj, bj)
+}
+
+func sameBudget(a, b harness.ExecutionBudget) bool {
 	aj, err := json.Marshal(a)
 	if err != nil {
 		return false

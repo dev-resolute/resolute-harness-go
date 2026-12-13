@@ -210,15 +210,29 @@ const (
 	SettledErrResultInvalid SettledErrorCode = "result_schema_invalid"
 	// SettledErrCancelled means the submission was cancelled by the orphan
 	// cascade: its parent settled terminally (HARNESS-15).
-	SettledErrCancelled SettledErrorCode = "cancelled_by_parent"
+	SettledErrCancelled               SettledErrorCode = "cancelled_by_parent"
+	SettledErrBudgetTurns             SettledErrorCode = "budget_exceeded_turns"
+	SettledErrBudgetToolCalls         SettledErrorCode = "budget_exceeded_tool_calls"
+	SettledErrBudgetDuration          SettledErrorCode = "budget_exceeded_duration"
+	SettledErrBudgetTokens            SettledErrorCode = "budget_exceeded_tokens"
+	SettledErrBudgetUnavailableTokens SettledErrorCode = "budget_unavailable_tokens"
 )
 
+// BudgetMetadata identifies one enforced budget dimension. Observed is null
+// only when the dimension's observed value is genuinely unavailable.
+type BudgetMetadata struct {
+	Field    string `json:"field"`
+	Limit    int    `json:"limit"`
+	Observed *int   `json:"observed"`
+}
+
 // SettledPayload is the payload of a submission_settled record. Result is
-// present only when the prompt requested a structured result.
+// present only when the prompt requested a structured result and succeeded.
 type SettledPayload struct {
 	Status    SettledStatus    `json:"status"`
 	Error     string           `json:"error,omitempty"`
 	ErrorCode SettledErrorCode `json:"errorCode,omitempty"`
+	Metadata  *BudgetMetadata  `json:"metadata,omitempty"`
 	Result    json.RawMessage  `json:"result,omitempty"`
 }
 

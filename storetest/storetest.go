@@ -27,6 +27,7 @@ func Run(t *testing.T, factory Factory) {
 	}{
 		{"AdmissionIdempotentReplay", testAdmissionIdempotentReplay},
 		{"AdmissionPayloadConflict", testAdmissionPayloadConflict},
+		{"ExecutionBudgetRoundTrip", testExecutionBudgetRoundTrip},
 		{"GetSubmissionNotFound", testGetSubmissionNotFound},
 		{"RunnableHeadPerSession", testRunnableHeadPerSession},
 		{"RunnableExcludesBusySessions", testRunnableExcludesBusySessions},
@@ -136,6 +137,34 @@ func testAdmissionPayloadConflict(t *testing.T, s harness.Store) {
 	_, err := s.AdmitSubmission(ctx, mutated)
 	if !errors.Is(err, harness.ErrDispatchConflict) {
 		t.Fatalf("mutated re-admission error = %v, want ErrDispatchConflict", err)
+	}
+}
+
+func testExecutionBudgetRoundTrip(t *testing.T, s harness.Store) {
+	ctx := ctxT(t)
+	sub := newSubmission("budget")
+	three, four, five, six := 3, 4, 5, 6
+	sub.ExecutionBudget = harness.ExecutionBudget{
+		MaxTurns: &three, MaxToolCalls: &four, MaxDurationSeconds: &five, MaxTokens: &six,
+	}
+	if _, err := s.AdmitSubmission(ctx, sub); err != nil {
+		t.Fatalf("AdmitSubmission: %v", err)
+	}
+	got, err := s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission: %v", err)
+	}
+	if got.ExecutionBudget.MaxTurns == nil || *got.ExecutionBudget.MaxTurns != 3 ||
+		got.ExecutionBudget.MaxToolCalls == nil || *got.ExecutionBudget.MaxToolCalls != 4 ||
+		got.ExecutionBudget.MaxDurationSeconds == nil || *got.ExecutionBudget.MaxDurationSeconds != 5 ||
+		got.ExecutionBudget.MaxTokens == nil || *got.ExecutionBudget.MaxTokens != 6 {
+		t.Fatalf("execution budget = %+v, want all dimensions preserved", got.ExecutionBudget)
+	}
+	mutated := sub
+	two := 2
+	mutated.ExecutionBudget.MaxTurns = &two
+	if _, err := s.AdmitSubmission(ctx, mutated); !errors.Is(err, harness.ErrDispatchConflict) {
+		t.Fatalf("budget-mutated replay error = %v, want ErrDispatchConflict", err)
 	}
 }
 

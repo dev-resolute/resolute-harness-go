@@ -40,14 +40,15 @@ func (t *transport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // dispatchBody is the POST request body: the inbound message plus optional
 // session and dispatch id.
 type dispatchBody struct {
-	Kind          InboundKind     `json:"kind"`
-	Body          string          `json:"body"`
-	Attachments   []AttachmentRef `json:"attachments,omitempty"`
-	Signal        *SignalMeta     `json:"signal,omitempty"`
-	ResultSchema  json.RawMessage `json:"resultSchema,omitempty"`
-	ResultRetries int             `json:"resultRetries,omitempty"`
-	Session       string          `json:"session,omitempty"`
-	DispatchID    string          `json:"dispatchId,omitempty"`
+	Kind            InboundKind     `json:"kind"`
+	Body            string          `json:"body"`
+	Attachments     []AttachmentRef `json:"attachments,omitempty"`
+	Signal          *SignalMeta     `json:"signal,omitempty"`
+	ResultSchema    json.RawMessage `json:"resultSchema,omitempty"`
+	ResultRetries   int             `json:"resultRetries,omitempty"`
+	ExecutionBudget ExecutionBudget `json:"executionBudget"`
+	Session         string          `json:"session,omitempty"`
+	DispatchID      string          `json:"dispatchId,omitempty"`
 }
 
 func (t *transport) handleDispatch(w http.ResponseWriter, r *http.Request) {
@@ -57,10 +58,11 @@ func (t *transport) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := Dispatch{
-		Agent:      r.PathValue("name"),
-		Instance:   InstanceID(r.PathValue("id")),
-		Session:    body.Session,
-		DispatchID: body.DispatchID,
+		Agent:           r.PathValue("name"),
+		Instance:        InstanceID(r.PathValue("id")),
+		Session:         body.Session,
+		DispatchID:      body.DispatchID,
+		ExecutionBudget: body.ExecutionBudget,
 		Message: DispatchMessage{
 			Kind:          body.Kind,
 			Body:          body.Body,

@@ -86,8 +86,8 @@ type SubmissionWait struct {
 // every state transition an atomic CAS on the expected prior state.
 type SubmissionStore interface {
 	// AdmitSubmission durably admits sub. Re-admitting the same ID with an
-	// identical Input returns the previously stored submission; a different
-	// Input returns ErrDispatchConflict.
+	// identical Input and ExecutionBudget returns the previously stored
+	// submission; a difference in either returns ErrDispatchConflict.
 	AdmitSubmission(ctx context.Context, sub Submission) (Submission, error)
 	// GetSubmission returns the submission by id, or ErrSubmissionNotFound.
 	GetSubmission(ctx context.Context, id string) (Submission, error)

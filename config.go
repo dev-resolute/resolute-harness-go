@@ -32,6 +32,33 @@ func (osEnv) Secret(name string) string { return os.Getenv(name) }
 // when Config.Env is nil.
 func OSEnv() Env { return osEnv{} }
 
+// ExecutionBudget bounds one submission. Nil fields are unbounded; non-nil
+// fields must be positive. The effective value is frozen at dispatch.
+type ExecutionBudget struct {
+	MaxTurns           *int `json:"maxTurns,omitempty"`
+	MaxToolCalls       *int `json:"maxToolCalls,omitempty"`
+	MaxDurationSeconds *int `json:"maxDurationSeconds,omitempty"`
+	MaxTokens          *int `json:"maxTokens,omitempty"`
+}
+
+// Validate rejects non-positive configured dimensions.
+func (b ExecutionBudget) Validate() error {
+	for _, dimension := range []struct {
+		name  string
+		value *int
+	}{
+		{name: "maxTurns", value: b.MaxTurns},
+		{name: "maxToolCalls", value: b.MaxToolCalls},
+		{name: "maxDurationSeconds", value: b.MaxDurationSeconds},
+		{name: "maxTokens", value: b.MaxTokens},
+	} {
+		if dimension.value != nil && *dimension.value <= 0 {
+			return fmt.Errorf("%w: executionBudget.%s must be positive", ErrInvalidDispatch, dimension.name)
+		}
+	}
+	return nil
+}
+
 // AgentRuntimeConfig is the result of an AgentDefinition initializer: the
 // complete, catalog-free declaration of how one agent instance runs
 // (ADR-0007). Model is a "provider/model" ref resolved against Providers by

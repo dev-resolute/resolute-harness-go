@@ -120,9 +120,8 @@ CREATE TABLE attachments (
 );
 `
 
-// A v1 database opens under the current build: the migration chain gains
-// last_error (v1->v2) and then the six v3 columns in one transaction.
-func TestMigrationV1ToV3(t *testing.T) {
+// A v1 database opens under the current build through the complete migration chain.
+func TestMigrationV1ToCurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "harness.db")
 	ctx := context.Background()
 
@@ -163,7 +162,7 @@ func TestMigrationV1ToV3(t *testing.T) {
 		}
 	})
 
-	// user_version is stamped 3 and every migrated column exists.
+	// user_version is stamped 4 and every migrated column exists.
 	check, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("sql.Open (check): %v", err)
@@ -173,8 +172,8 @@ func TestMigrationV1ToV3(t *testing.T) {
 	if err := check.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("user_version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 	rows, err := check.Query("PRAGMA table_info(submissions)")
 	if err != nil {
@@ -197,7 +196,7 @@ func TestMigrationV1ToV3(t *testing.T) {
 	for _, col := range []string{
 		"last_error",
 		"parent_submission_id", "parent_call_id", "depth",
-		"pending_resume", "wait_until_ns", "cancel_requested",
+		"pending_resume", "wait_until_ns", "cancel_requested", "execution_budget_json",
 	} {
 		if !columns[col] {
 			t.Fatalf("submissions missing migrated column %q (have %v)", col, columns)
@@ -218,10 +217,8 @@ func TestMigrationV1ToV3(t *testing.T) {
 	}
 }
 
-// A v2 database opens under the current build: the v2->v3 migration adds the
-// six new columns, stamps user_version 3, and leaves pre-existing rows
-// reading back with zero-valued new fields.
-func TestMigrationV2ToV3(t *testing.T) {
+// A v2 database opens under the current build with all durable fields.
+func TestMigrationV2ToCurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "harness.db")
 	ctx := context.Background()
 
@@ -264,7 +261,7 @@ func TestMigrationV2ToV3(t *testing.T) {
 		}
 	})
 
-	// user_version is stamped 3 and the six new columns exist.
+	// user_version is stamped 4 and all migrated columns exist.
 	check, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("sql.Open (check): %v", err)
@@ -274,8 +271,8 @@ func TestMigrationV2ToV3(t *testing.T) {
 	if err := check.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("user_version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 	rows, err := check.Query("PRAGMA table_info(submissions)")
 	if err != nil {
@@ -297,7 +294,7 @@ func TestMigrationV2ToV3(t *testing.T) {
 	}
 	for _, col := range []string{
 		"parent_submission_id", "parent_call_id", "depth",
-		"pending_resume", "wait_until_ns", "cancel_requested",
+		"pending_resume", "wait_until_ns", "cancel_requested", "execution_budget_json",
 	} {
 		if !columns[col] {
 			t.Fatalf("submissions missing migrated column %q (have %v)", col, columns)

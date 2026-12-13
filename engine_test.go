@@ -432,15 +432,19 @@ func TestHTTPIdempotentReplayAndConflict(t *testing.T) {
 	server := httptest.NewServer(rt.Handler())
 	t.Cleanup(server.Close)
 
-	body := `{"kind":"user","body":"hello","dispatchId":"delivery-7"}`
+	body := `{"kind":"user","body":"hello","dispatchId":"delivery-7","executionBudget":{"maxTurns":1}}`
 	var first, replay harness.DispatchResult
 	postDispatch(t, server, "/agents/support/acme", body, http.StatusAccepted, &first)
 	postDispatch(t, server, "/agents/support/acme", body, http.StatusAccepted, &replay)
 	if first != replay {
 		t.Fatalf("replayed 202 body = %+v, want original %+v", replay, first)
 	}
-	mutated := `{"kind":"user","body":"DIFFERENT","dispatchId":"delivery-7"}`
+	mutated := `{"kind":"user","body":"DIFFERENT","dispatchId":"delivery-7","executionBudget":{"maxTurns":1}}`
 	postDispatch(t, server, "/agents/support/acme", mutated, http.StatusConflict, nil)
+	widenedBudget := `{"kind":"user","body":"hello","dispatchId":"delivery-7","executionBudget":{"maxTurns":2}}`
+	postDispatch(t, server, "/agents/support/acme", widenedBudget, http.StatusConflict, nil)
+	invalidBudget := `{"kind":"user","body":"hello","dispatchId":"delivery-8","executionBudget":{"maxTurns":0}}`
+	postDispatch(t, server, "/agents/support/acme", invalidBudget, http.StatusBadRequest, nil)
 }
 
 // routingProvider fans requests out to per-session MockProviders keyed by a
@@ -991,6 +995,474 @@ func TestStructuredSettlementResultIsPreserved(t *testing.T) {
 		return
 	}
 	t.Fatal("submission_settled record not found")
+}
+
+func budgetInt(v int) *int { return &v }
+
+func budgetUsage(tokens int) pi.Usage { return pi.Usage{InputTokens: tokens} }
+
+func budgetFullUsage() *pi.Usage {
+	return &pi.Usage{InputTokens: 1, CacheReadTokens: 1, CacheWriteTokens: 1, OutputTokens: 1, ThinkingTokens: 1, PromptTokens: 100}
+}
+
+func dispatchBudgetPrompt(t *testing.T, rt *harness.Runtime, message harness.DispatchMessage, budget harness.ExecutionBudget) (harness.DispatchResult, harness.SettledPayload, []harness.Record) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := rt.Dispatch(ctx, harness.Dispatch{
+		Agent: "support", Instance: "acme", Message: message, ExecutionBudget: budget,
+	})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	settled, err := rt.Wait(ctx, res.SubmissionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	recs, err := rt.Records(ctx, res.ConversationID, "")
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	return res, settled, recs
+}
+
+func assertBudgetFailure(t *testing.T, settled harness.SettledPayload, code harness.SettledErrorCode, field string, limit int, observed *int, unknownObserved bool) {
+	t.Helper()
+	if settled.Status != harness.SettledFailed || settled.ErrorCode != code {
+		t.Fatalf("settled = %+v, want failed/%s", settled, code)
+	}
+	if len(settled.Result) != 0 {
+		t.Fatalf("budget failure returned structured result %s", settled.Result)
+	}
+	if settled.Metadata == nil {
+		t.Fatal("budget failure has no metadata")
+	}
+	got := *settled.Metadata
+	if got.Field != field || got.Limit != limit {
+		t.Fatalf("budget metadata = %+v, want field %s limit %d", got, field, limit)
+	}
+	switch {
+	case unknownObserved:
+		if got.Observed != nil {
+			t.Fatalf("observed = %d, want null for unavailable usage", *got.Observed)
+		}
+	case observed != nil:
+		if got.Observed == nil || *got.Observed != *observed {
+			t.Fatalf("observed = %v, want %d", got.Observed, *observed)
+		}
+	default:
+		if got.Observed == nil || *got.Observed < limit {
+			t.Fatalf("observed = %v, want measured duration >= %d", got.Observed, limit)
+		}
+	}
+}
+
+type budgetBlockingProvider struct{ calls atomic.Int64 }
+
+func (*budgetBlockingProvider) Name() string { return "mock" }
+func (*budgetBlockingProvider) Capabilities(string) llm.ProviderCapabilities {
+	return llm.ProviderCapabilities{}
+}
+func (p *budgetBlockingProvider) Stream(ctx context.Context, req llm.LLMRequest) llm.EventStream {
+	return llm.Run(ctx, req, func(ctx context.Context, _ llm.LLMRequest, _ func(llm.LLMEvent) error, _ map[string]string, _ func(int, map[string]string)) ([]llm.Message, error) {
+		p.calls.Add(1)
+		<-ctx.Done()
+		return nil, context.Cause(ctx)
+	})
+}
+
+func TestExecutionBudgetBoundaries(t *testing.T) {
+	textWithUsage := func(text string, usage *pi.Usage) *telemetryProvider {
+		return &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			if usage != nil {
+				if err := emitTelemetryUsage(emit, *usage); err != nil {
+					return nil, err
+				}
+			}
+			if err := emit(llm.TextDeltaEvent{Delta: text}); err != nil {
+				return nil, err
+			}
+			if err := emit(llm.MessageEndEvent{StopReason: llm.StopReasonStop}); err != nil {
+				return nil, err
+			}
+			return telemetryTextMessage(text), nil
+		}}
+	}
+	toolThenText := func(repeatTool bool) *telemetryProvider {
+		return &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			if call == 1 || repeatTool {
+				tc := llm.ToolCallContent{CallID: fmt.Sprintf("budget-tool-%d", call), ToolName: "get_weather", Args: json.RawMessage(`{"city":"Berlin"}`)}
+				if err := emit(llm.ToolCallEndEvent{CallID: tc.CallID, ToolName: tc.ToolName, Args: tc.Args}); err != nil {
+					return nil, err
+				}
+				if err := emitTelemetryUsage(emit, budgetUsage(1)); err != nil {
+					return nil, err
+				}
+				if err := emit(llm.MessageEndEvent{StopReason: llm.StopReasonToolUse}); err != nil {
+					return nil, err
+				}
+				return []llm.Message{{Role: "assistant", Content: tc}}, nil
+			}
+			if err := emitTelemetryText(emit, "done", budgetUsage(1)); err != nil {
+				return nil, err
+			}
+			return telemetryTextMessage("done"), nil
+		}}
+	}
+	failingWeatherTool := pi.NewTool(pi.Tool[struct {
+		City string `json:"city"`
+	}]{
+		Name: "get_weather",
+		Execute: func(ctx context.Context, params struct {
+			City string `json:"city"`
+		}) (pi.ToolResult, error) {
+			return pi.ToolResult{}, errors.New("weather unavailable")
+		},
+	})
+	terminalWeatherTool := func(terminate, suspend bool) pi.RegisteredTool {
+		return pi.NewTool(pi.Tool[struct {
+			City string `json:"city"`
+		}]{
+			Name: "get_weather",
+			Execute: func(ctx context.Context, params struct {
+				City string `json:"city"`
+			}) (pi.ToolResult, error) {
+				return pi.ToolResult{Content: "done", Terminate: terminate, Suspend: suspend}, nil
+			},
+		})
+	}
+
+	tests := []struct {
+		name             string
+		budget           harness.ExecutionBudget
+		provider         llm.LLMProvider
+		tools            []pi.RegisteredTool
+		message          harness.DispatchMessage
+		pendingAge       time.Duration
+		wantCode         harness.SettledErrorCode
+		wantField        string
+		wantLimit        int
+		wantObserved     *int
+		unknownObserved  bool
+		wantCalls        int
+		wantTurns        int
+		wantToolCalls    int
+		wantToolOutcomes int
+		wantAssistant    bool
+		wantResult       string
+	}{
+		{
+			name: "exact turn limit succeeds", budget: harness.ExecutionBudget{MaxTurns: budgetInt(2)},
+			provider: toolThenText(false), tools: []pi.RegisteredTool{weatherTool()},
+			wantCalls: 2, wantTurns: 2, wantToolCalls: 1, wantToolOutcomes: 1, wantAssistant: true,
+		},
+		{
+			name: "additional turn fails before model work", budget: harness.ExecutionBudget{MaxTurns: budgetInt(1)},
+			provider: toolThenText(false), tools: []pi.RegisteredTool{weatherTool()},
+			wantCode: harness.SettledErrBudgetTurns, wantField: "maxTurns", wantLimit: 1, wantObserved: budgetInt(2),
+			wantCalls: 1, wantTurns: 1, wantToolCalls: 1, wantToolOutcomes: 1,
+		},
+		{
+			name: "exact Tool limit succeeds", budget: harness.ExecutionBudget{MaxToolCalls: budgetInt(1)},
+			provider: toolThenText(false), tools: []pi.RegisteredTool{weatherTool()},
+			wantCalls: 2, wantTurns: 2, wantToolCalls: 1, wantToolOutcomes: 1, wantAssistant: true,
+		},
+		{
+			name: "failed Tool counts and additional Tool fails", budget: harness.ExecutionBudget{MaxToolCalls: budgetInt(1)},
+			provider: toolThenText(true), tools: []pi.RegisteredTool{failingWeatherTool},
+			wantCode: harness.SettledErrBudgetToolCalls, wantField: "maxToolCalls", wantLimit: 1, wantObserved: budgetInt(2),
+			wantCalls: 2, wantTurns: 2, wantToolCalls: 1, wantToolOutcomes: 1,
+		},
+		{
+			name: "exact turn limit allows terminating Tool", budget: harness.ExecutionBudget{MaxTurns: budgetInt(1)},
+			provider: toolThenText(false), tools: []pi.RegisteredTool{terminalWeatherTool(true, false)},
+			wantCalls: 1, wantTurns: 1, wantToolCalls: 1, wantToolOutcomes: 1,
+		},
+		{
+			name: "exact turn limit allows bare suspension", budget: harness.ExecutionBudget{MaxTurns: budgetInt(1)},
+			provider: toolThenText(false), tools: []pi.RegisteredTool{terminalWeatherTool(false, true)},
+			wantCalls: 1, wantTurns: 1, wantToolCalls: 1, wantToolOutcomes: 1,
+		},
+		{
+			name: "exact token limit preserves successful structured result", budget: harness.ExecutionBudget{MaxTokens: budgetInt(5)},
+			provider:  textWithUsage(`{"severity":"high","component":"auth"}`, budgetFullUsage()),
+			message:   harness.DispatchMessage{Kind: harness.InboundUser, Body: "triage", ResultSchema: json.RawMessage(severitySchema)},
+			wantCalls: 1, wantTurns: 1, wantAssistant: true, wantResult: `{"severity":"high","component":"auth"}`,
+		},
+		{
+			name: "crossing token limit preserves partial output without result", budget: harness.ExecutionBudget{MaxTokens: budgetInt(4)},
+			provider: textWithUsage(`{"severity":"high","component":"auth"}`, budgetFullUsage()),
+			message:  harness.DispatchMessage{Kind: harness.InboundUser, Body: "triage", ResultSchema: json.RawMessage(severitySchema)},
+			wantCode: harness.SettledErrBudgetTokens, wantField: "maxTokens", wantLimit: 4, wantObserved: budgetInt(5),
+			wantCalls: 1, wantTurns: 1, wantAssistant: true,
+		},
+		{
+			name: "unavailable token usage fails closed", budget: harness.ExecutionBudget{MaxTokens: budgetInt(5)},
+			provider: textWithUsage("partial answer", nil),
+			wantCode: harness.SettledErrBudgetUnavailableTokens, wantField: "maxTokens", wantLimit: 5, unknownObserved: true,
+			wantCalls: 1, wantTurns: 1, wantAssistant: true,
+		},
+		{
+			name: "work within duration limit succeeds", budget: harness.ExecutionBudget{MaxDurationSeconds: budgetInt(1)},
+			provider:  textWithUsage("fast", func() *pi.Usage { u := budgetUsage(1); return &u }()),
+			wantCalls: 1, wantTurns: 1, wantAssistant: true,
+		},
+		{
+			name: "duration cancels in-flight model call", budget: harness.ExecutionBudget{MaxDurationSeconds: budgetInt(1)},
+			provider: &budgetBlockingProvider{},
+			wantCode: harness.SettledErrBudgetDuration, wantField: "maxDurationSeconds", wantLimit: 1,
+			wantCalls: 1, wantTurns: 1,
+		},
+		{
+			name: "pending queue time excluded from duration", budget: harness.ExecutionBudget{MaxDurationSeconds: budgetInt(1)},
+			provider: textWithUsage("dequeued", func() *pi.Usage { u := budgetUsage(1); return &u }()), pendingAge: 2 * time.Hour,
+			wantCalls: 1, wantTurns: 1, wantAssistant: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := memory.New()
+			rt := startRuntime(t, engineConfig(tc.provider, store, func(cfg *harness.AgentRuntimeConfig) {
+				cfg.Tools = tc.tools
+				cfg.SubmissionTimeout = 3 * time.Hour
+			}))
+			message := tc.message
+			if message.Kind == "" {
+				message = harness.UserMessage("budget test")
+			}
+			var res harness.DispatchResult
+			var settled harness.SettledPayload
+			var recs []harness.Record
+			if tc.pendingAge > 0 {
+				ctx := context.Background()
+				conv, _, err := store.EnsureConversation(ctx, harness.Conversation{
+					ID: "01A0BUDGETCONV000000000000", CreatedAt: time.Now().Add(-tc.pendingAge),
+					Key: harness.SessionKey{Agent: "support", Instance: "acme", Session: "default"},
+				})
+				if err != nil {
+					t.Fatalf("EnsureConversation: %v", err)
+				}
+				sub, err := store.AdmitSubmission(ctx, harness.Submission{
+					ID: "01A0BUDGETSUB0000000000000", SessionKey: conv.Key, ConversationID: conv.ID,
+					Status: harness.StatusQueued, Input: message, ExecutionBudget: tc.budget,
+					CreatedAt: time.Now().Add(-tc.pendingAge),
+				})
+				if err != nil {
+					t.Fatalf("AdmitSubmission: %v", err)
+				}
+				settled, err = rt.Wait(ctx, sub.ID)
+				if err != nil {
+					t.Fatalf("Wait: %v", err)
+				}
+				res = harness.DispatchResult{SubmissionID: sub.ID, ConversationID: conv.ID}
+				recs, err = rt.Records(ctx, conv.ID, "")
+				if err != nil {
+					t.Fatalf("Records: %v", err)
+				}
+			} else {
+				res, settled, recs = dispatchBudgetPrompt(t, rt, message, tc.budget)
+			}
+
+			if tc.wantCode == "" {
+				if settled.Status != harness.SettledSucceeded {
+					t.Fatalf("settled = %+v, want success at exact limit", settled)
+				}
+				if tc.wantResult != "" && string(settled.Result) != tc.wantResult {
+					t.Fatalf("result = %s, want %s", settled.Result, tc.wantResult)
+				}
+			} else {
+				assertBudgetFailure(t, settled, tc.wantCode, tc.wantField, tc.wantLimit, tc.wantObserved, tc.unknownObserved)
+			}
+			if got := countKind(recs, harness.KindTurnStarted); got != tc.wantTurns {
+				t.Fatalf("turn_started = %d, want %d", got, tc.wantTurns)
+			}
+			if got := countKind(recs, harness.KindTurnEnded); got != tc.wantTurns {
+				t.Fatalf("turn_ended = %d, want complete pairs %d", got, tc.wantTurns)
+			}
+			if got := countKind(recs, harness.KindAssistantToolCall); got != tc.wantToolCalls {
+				t.Fatalf("assistant_tool_call = %d, want %d", got, tc.wantToolCalls)
+			}
+			if got := countKind(recs, harness.KindToolOutcome); got != tc.wantToolOutcomes {
+				t.Fatalf("tool_outcome = %d, want %d", got, tc.wantToolOutcomes)
+			}
+			if got := countKind(recs, harness.KindAssistantMessageCompleted) > 0; got != tc.wantAssistant {
+				t.Fatalf("partial assistant output present = %v, want %v", got, tc.wantAssistant)
+			}
+			var calls int
+			switch p := tc.provider.(type) {
+			case *telemetryProvider:
+				calls = int(p.calls.Load())
+			case *budgetBlockingProvider:
+				calls = int(p.calls.Load())
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("provider calls = %d, want %d", calls, tc.wantCalls)
+			}
+			for _, rec := range recs {
+				if rec.Kind != harness.KindSubmissionSettled || rec.SubmissionID != res.SubmissionID {
+					continue
+				}
+				var payload harness.SettledPayload
+				if err := rec.DecodePayload(&payload); err != nil {
+					t.Fatalf("DecodePayload: %v", err)
+				}
+				if len(payload.Result) != len(settled.Result) {
+					t.Fatalf("canonical result = %s, Wait result = %s", payload.Result, settled.Result)
+				}
+			}
+		})
+	}
+}
+
+func TestExecutionBudgetCountsRetriesCorrectiveTurnsAndCompaction(t *testing.T) {
+	t.Run("transient retry turn", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			if err := emitTelemetryUsage(emit, budgetUsage(1)); err != nil {
+				return nil, err
+			}
+			if call == 1 {
+				return nil, errors.New("upstream 503")
+			}
+			return telemetryTextMessage("unexpected retry"), emit(llm.MessageEndEvent{StopReason: llm.StopReasonStop})
+		}}
+		rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+		_, settled, recs := dispatchBudgetPrompt(t, rt, harness.UserMessage("retry"), harness.ExecutionBudget{MaxTurns: budgetInt(1)})
+		assertBudgetFailure(t, settled, harness.SettledErrBudgetTurns, "maxTurns", 1, budgetInt(2), false)
+		if provider.calls.Load() != 1 || countKind(recs, harness.KindTurnStarted) != 1 {
+			t.Fatalf("retry started work beyond turn budget: calls=%d records=%d", provider.calls.Load(), countKind(recs, harness.KindTurnStarted))
+		}
+	})
+
+	t.Run("tokens accumulate across transient retry", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			if err := emitTelemetryUsage(emit, budgetUsage(1)); err != nil {
+				return nil, err
+			}
+			if call == 1 {
+				return nil, errors.New("upstream 503")
+			}
+			if err := emit(llm.TextDeltaEvent{Delta: "too expensive"}); err != nil {
+				return nil, err
+			}
+			return telemetryTextMessage("too expensive"), emit(llm.MessageEndEvent{StopReason: llm.StopReasonStop})
+		}}
+		rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+		_, settled, _ := dispatchBudgetPrompt(t, rt, harness.UserMessage("retry"), harness.ExecutionBudget{MaxTokens: budgetInt(1)})
+		assertBudgetFailure(t, settled, harness.SettledErrBudgetTokens, "maxTokens", 1, budgetInt(2), false)
+		if provider.calls.Load() != 2 {
+			t.Fatalf("provider calls = %d, want failed call and checked retry", provider.calls.Load())
+		}
+	})
+
+	t.Run("corrective turn beyond limit", func(t *testing.T) {
+		provider := textProviderForBudgetCorrection()
+		rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+		_, settled, recs := dispatchBudgetPrompt(t, rt, harness.DispatchMessage{
+			Kind: harness.InboundUser, Body: "triage", ResultSchema: json.RawMessage(severitySchema),
+		}, harness.ExecutionBudget{MaxTurns: budgetInt(1)})
+		assertBudgetFailure(t, settled, harness.SettledErrBudgetTurns, "maxTurns", 1, budgetInt(2), false)
+		if provider.calls.Load() != 1 || countKind(recs, harness.KindUserMessage) != 1 {
+			t.Fatalf("corrective work started beyond budget: calls=%d user records=%d", provider.calls.Load(), countKind(recs, harness.KindUserMessage))
+		}
+	})
+
+	t.Run("exact corrective turn limit succeeds", func(t *testing.T) {
+		provider := textProviderForBudgetCorrection()
+		rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+		_, settled, _ := dispatchBudgetPrompt(t, rt, harness.DispatchMessage{
+			Kind: harness.InboundUser, Body: "triage", ResultSchema: json.RawMessage(severitySchema),
+		}, harness.ExecutionBudget{MaxTurns: budgetInt(2)})
+		if settled.Status != harness.SettledSucceeded || string(settled.Result) != `{"severity":"high","component":"auth"}` {
+			t.Fatalf("settled = %+v, want exact corrective-limit success", settled)
+		}
+	})
+
+	t.Run("compaction model call", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			switch call {
+			case 1:
+				text := strings.Repeat(longAnswer, 4)
+				return telemetryTextMessage(text), emitTelemetryText(emit, text, budgetUsage(1))
+			case 2:
+				if err := emitTelemetryUsage(emit, budgetUsage(1)); err != nil {
+					return nil, err
+				}
+				return nil, overflowErr
+			case 3:
+				return telemetryTextMessage("compact summary"), emitTelemetryText(emit, "compact summary", budgetUsage(2))
+			default:
+				return telemetryTextMessage("must not run"), emitTelemetryText(emit, "must not run", budgetUsage(1))
+			}
+		}}
+		rt, _ := recoveryRuntime(t, provider, 0)
+		_, first, _ := dispatchTelemetryPrompt(t, rt, harness.UserMessage("plan the migration"))
+		if first.Status != harness.SettledSucceeded {
+			t.Fatalf("first settled = %+v", first)
+		}
+		_, settled, _ := dispatchBudgetPrompt(t, rt, harness.UserMessage("now execute it"), harness.ExecutionBudget{MaxTokens: budgetInt(2)})
+		assertBudgetFailure(t, settled, harness.SettledErrBudgetTokens, "maxTokens", 2, budgetInt(3), false)
+		if provider.calls.Load() != 3 {
+			t.Fatalf("provider calls = %d, want overflow and compaction only after setup", provider.calls.Load())
+		}
+	})
+}
+
+func textProviderForBudgetCorrection() *telemetryProvider {
+	return &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+		text := "not JSON"
+		if call > 1 {
+			text = `{"severity":"high","component":"auth"}`
+		}
+		if err := emitTelemetryText(emit, text, budgetUsage(1)); err != nil {
+			return nil, err
+		}
+		return telemetryTextMessage(text), nil
+	}}
+}
+
+func TestExecutionBudgetDurationIncludesInitialization(t *testing.T) {
+	provider := mock.New("mock")
+	rt := startRuntime(t, harness.Config{
+		Agents: map[string]harness.AgentDefinition{
+			"support": {Initialize: func(ctx context.Context, id harness.InstanceID, env harness.Env) (harness.AgentRuntimeConfig, error) {
+				<-ctx.Done()
+				return harness.AgentRuntimeConfig{}, context.Cause(ctx)
+			}},
+		},
+		Store: memory.New(), ClaimInterval: 20 * time.Millisecond,
+	})
+	_, settled, _ := dispatchBudgetPrompt(t, rt, harness.UserMessage("slow bootstrap"), harness.ExecutionBudget{MaxDurationSeconds: budgetInt(1)})
+	assertBudgetFailure(t, settled, harness.SettledErrBudgetDuration, "maxDurationSeconds", 1, nil, false)
+	if provider.Called() != 0 {
+		t.Fatalf("provider calls = %d, want no model work after initialization timeout", provider.Called())
+	}
+}
+
+func TestExecutionBudgetRejectsNonPositiveDimensions(t *testing.T) {
+	tests := []struct {
+		name   string
+		budget harness.ExecutionBudget
+	}{
+		{name: "zero turns", budget: harness.ExecutionBudget{MaxTurns: budgetInt(0)}},
+		{name: "negative turns", budget: harness.ExecutionBudget{MaxTurns: budgetInt(-1)}},
+		{name: "zero Tools", budget: harness.ExecutionBudget{MaxToolCalls: budgetInt(0)}},
+		{name: "negative duration", budget: harness.ExecutionBudget{MaxDurationSeconds: budgetInt(-1)}},
+		{name: "zero tokens", budget: harness.ExecutionBudget{MaxTokens: budgetInt(0)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, err := harness.NewRuntime(engineConfig(mock.New("mock"), memory.New(), nil))
+			if err != nil {
+				t.Fatalf("NewRuntime: %v", err)
+			}
+			_, err = rt.Dispatch(context.Background(), harness.Dispatch{
+				Agent: "support", Instance: "acme", Message: harness.UserMessage("invalid"), ExecutionBudget: tc.budget,
+			})
+			if !errors.Is(err, harness.ErrInvalidDispatch) {
+				t.Fatalf("Dispatch error = %v, want ErrInvalidDispatch", err)
+			}
+		})
+	}
 }
 
 // waitForRecordKind polls until a record of the given kind is durable in the
