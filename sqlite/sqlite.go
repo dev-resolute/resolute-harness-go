@@ -23,7 +23,7 @@ import (
 // schemaVersion is stamped into PRAGMA user_version on initialization and
 // checked on every open. Opening a database from a newer build fails with
 // harness.ErrUnsupportedSchema instead of corrupting it.
-const schemaVersion = 3
+const schemaVersion = 4
 
 const schema = `
 CREATE TABLE IF NOT EXISTS conversations (
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS submissions (
 	pending_resume   INTEGER NOT NULL DEFAULT 0,
 	wait_until_ns    INTEGER NOT NULL DEFAULT 0,
 	cancel_requested INTEGER NOT NULL DEFAULT 0,
+	execution_budget_json BLOB NOT NULL DEFAULT '{}',
 	created_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS submissions_by_session ON submissions(session_key, seq);
@@ -125,8 +126,8 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("stamp schema version in %s: %w", path, err)
 		}
-	case 1, 2:
-		if err := migrateToV3(db, path, version); err != nil {
+	case 1, 2, 3:
+		if err := migrateToV4(db, path, version); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -140,12 +141,9 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// migrateToV3 upgrades a v1 or v2 database to the current schema inside a
-// single transaction: a crash mid-migration rolls back to the pre-migration
-// version instead of wedging the DB between versions (some ALTERs applied,
-// user_version unstamped). v1 falls through to the v2 step after gaining
-// last_error.
-func migrateToV3(db *sql.DB, path string, from int) error {
+// migrateToV4 upgrades older databases to the current schema inside one
+// transaction, preserving the existing sequential migration chain.
+func migrateToV4(db *sql.DB, path string, from int) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin schema migration in %s: %w", path, err)
@@ -157,20 +155,25 @@ func migrateToV3(db *sql.DB, path string, from int) error {
 			return fmt.Errorf("migrate schema v1->v2 in %s: %w", path, err)
 		}
 	}
-	// v2 -> v3: submissions gained the parent-link and waiting-state
-	// columns (HARNESS-15).
-	for _, stmt := range []string{
-		"ALTER TABLE submissions ADD COLUMN parent_submission_id TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE submissions ADD COLUMN parent_call_id TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE submissions ADD COLUMN depth INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE submissions ADD COLUMN pending_resume INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE submissions ADD COLUMN wait_until_ns INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE submissions ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
-		"CREATE INDEX IF NOT EXISTS submissions_by_parent ON submissions(parent_submission_id)",
-	} {
-		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate schema v2->v3 in %s: %w", path, err)
+	if from <= 2 {
+		// v2 -> v3: submissions gained the parent-link and waiting-state
+		// columns (HARNESS-15).
+		for _, stmt := range []string{
+			"ALTER TABLE submissions ADD COLUMN parent_submission_id TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE submissions ADD COLUMN parent_call_id TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE submissions ADD COLUMN depth INTEGER NOT NULL DEFAULT 0",
+			"ALTER TABLE submissions ADD COLUMN pending_resume INTEGER NOT NULL DEFAULT 0",
+			"ALTER TABLE submissions ADD COLUMN wait_until_ns INTEGER NOT NULL DEFAULT 0",
+			"ALTER TABLE submissions ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
+			"CREATE INDEX IF NOT EXISTS submissions_by_parent ON submissions(parent_submission_id)",
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("migrate schema v2->v3 in %s: %w", path, err)
+			}
 		}
+	}
+	if _, err := tx.Exec("ALTER TABLE submissions ADD COLUMN execution_budget_json BLOB NOT NULL DEFAULT '{}'"); err != nil {
+		return fmt.Errorf("migrate schema v3->v4 in %s: %w", path, err)
 	}
 	// user_version participates in the transaction (unlike journal_mode),
 	// so the stamp commits or rolls back with the ALTERs.
@@ -292,13 +295,17 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 	if err != nil {
 		return harness.Submission{}, fmt.Errorf("marshal input: %w", err)
 	}
+	budgetJSON, err := json.Marshal(sub.ExecutionBudget)
+	if err != nil {
+		return harness.Submission{}, fmt.Errorf("marshal execution budget: %w", err)
+	}
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO submissions (id, session_key, agent, instance, session, conversation_id,
-			status, input_json, attempt_count, created_at,
+			status, input_json, execution_budget_json, attempt_count, created_at,
 			parent_submission_id, parent_call_id, depth, pending_resume, wait_until_ns, cancel_requested)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
 		sub.ID, sub.SessionKey.String(), sub.SessionKey.Agent, string(sub.SessionKey.Instance),
-		sub.SessionKey.Session, sub.ConversationID, string(sub.Status), inputJSON,
+		sub.SessionKey.Session, sub.ConversationID, string(sub.Status), inputJSON, budgetJSON,
 		sub.AttemptCount, sub.CreatedAt.UTC().Format(time.RFC3339Nano),
 		sub.ParentSubmissionID, sub.ParentCallID, sub.Depth, sub.PendingResume,
 		unixNanoOrZero(sub.WaitUntil), sub.CancelRequested)
@@ -318,7 +325,11 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 		if err != nil {
 			return harness.Submission{}, fmt.Errorf("marshal existing input: %w", err)
 		}
-		if string(existingInput) != string(inputJSON) {
+		existingBudget, err := json.Marshal(existing.ExecutionBudget)
+		if err != nil {
+			return harness.Submission{}, fmt.Errorf("marshal existing execution budget: %w", err)
+		}
+		if string(existingInput) != string(inputJSON) || string(existingBudget) != string(budgetJSON) {
 			return harness.Submission{}, harness.ErrDispatchConflict
 		}
 	}
@@ -326,16 +337,16 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 }
 
 const submissionColumns = `id, agent, instance, session, conversation_id, status,
-	input_json, attempt_count, attempt_id, owner_id, lease_expires_ns, last_error, created_at,
+	input_json, execution_budget_json, attempt_count, attempt_id, owner_id, lease_expires_ns, last_error, created_at,
 	parent_submission_id, parent_call_id, depth, pending_resume, wait_until_ns, cancel_requested`
 
 func scanSubmission(row interface{ Scan(...any) error }) (harness.Submission, error) {
 	var sub harness.Submission
-	var inputJSON []byte
+	var inputJSON, budgetJSON []byte
 	var leaseNS, waitUntilNS int64
 	var createdAt string
 	err := row.Scan(&sub.ID, &sub.SessionKey.Agent, &sub.SessionKey.Instance, &sub.SessionKey.Session,
-		&sub.ConversationID, &sub.Status, &inputJSON, &sub.AttemptCount, &sub.AttemptID,
+		&sub.ConversationID, &sub.Status, &inputJSON, &budgetJSON, &sub.AttemptCount, &sub.AttemptID,
 		&sub.OwnerID, &leaseNS, &sub.LastError, &createdAt,
 		&sub.ParentSubmissionID, &sub.ParentCallID, &sub.Depth, &sub.PendingResume,
 		&waitUntilNS, &sub.CancelRequested)
@@ -344,6 +355,9 @@ func scanSubmission(row interface{ Scan(...any) error }) (harness.Submission, er
 	}
 	if err := json.Unmarshal(inputJSON, &sub.Input); err != nil {
 		return harness.Submission{}, fmt.Errorf("unmarshal input of %s: %w", sub.ID, err)
+	}
+	if err := json.Unmarshal(budgetJSON, &sub.ExecutionBudget); err != nil {
+		return harness.Submission{}, fmt.Errorf("unmarshal execution budget of %s: %w", sub.ID, err)
 	}
 	if leaseNS != 0 {
 		sub.LeaseExpiresAt = time.Unix(0, leaseNS)
@@ -664,10 +678,13 @@ func (s *Store) CancelSubmission(ctx context.Context, submissionID, reason strin
 		}
 	case harness.StatusRunning:
 		// A running submission is only flagged; the owning coordinator
-		// cancels the run context and settles it.
+		// cancels the run context and settles it. Retain the first reason so
+		// recovery can reproduce the same bounded terminal cause.
 		if _, err := conn.ExecContext(ctx, `
-			UPDATE submissions SET cancel_requested = 1 WHERE id = ?`,
-			submissionID); err != nil {
+			UPDATE submissions SET cancel_requested = 1,
+				last_error = CASE WHEN cancel_requested = 0 THEN ? ELSE last_error END
+			WHERE id = ?`,
+			reason, submissionID); err != nil {
 			return false, fmt.Errorf("cancel %s: %w", submissionID, err)
 		}
 		wasRunning = true

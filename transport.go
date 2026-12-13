@@ -14,6 +14,7 @@ import (
 //	POST /agents/{name}/{id}            → 202 {submissionId, conversationId}
 //	POST /agents/{name}/{id}?wait=true  → 200 settled result
 //	GET  /agents/{name}/{id}            → SSE canonical records (Last-Event-ID = replay offset)
+//	POST /internal/v1/submissions/{submissionId}/cancel → cooperative cancellation
 //	GET  /healthz                       → liveness
 type transport struct {
 	rt  *Runtime
@@ -26,6 +27,7 @@ func newTransport(rt *Runtime) *transport {
 	t.mux.HandleFunc("GET /agents/{name}/{id}", t.handleStream)
 	t.mux.HandleFunc("POST /agents/{name}/{id}/steer", t.handleInject(func(rt *Runtime) injectFn { return rt.Steer }))
 	t.mux.HandleFunc("POST /agents/{name}/{id}/followup", t.handleInject(func(rt *Runtime) injectFn { return rt.FollowUp }))
+	t.mux.HandleFunc("POST /internal/v1/submissions/{submissionId}/cancel", t.handleCancel)
 	t.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -40,14 +42,15 @@ func (t *transport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // dispatchBody is the POST request body: the inbound message plus optional
 // session and dispatch id.
 type dispatchBody struct {
-	Kind          InboundKind     `json:"kind"`
-	Body          string          `json:"body"`
-	Attachments   []AttachmentRef `json:"attachments,omitempty"`
-	Signal        *SignalMeta     `json:"signal,omitempty"`
-	ResultSchema  json.RawMessage `json:"resultSchema,omitempty"`
-	ResultRetries int             `json:"resultRetries,omitempty"`
-	Session       string          `json:"session,omitempty"`
-	DispatchID    string          `json:"dispatchId,omitempty"`
+	Kind            InboundKind     `json:"kind"`
+	Body            string          `json:"body"`
+	Attachments     []AttachmentRef `json:"attachments,omitempty"`
+	Signal          *SignalMeta     `json:"signal,omitempty"`
+	ResultSchema    json.RawMessage `json:"resultSchema,omitempty"`
+	ResultRetries   int             `json:"resultRetries,omitempty"`
+	ExecutionBudget ExecutionBudget `json:"executionBudget"`
+	Session         string          `json:"session,omitempty"`
+	DispatchID      string          `json:"dispatchId,omitempty"`
 }
 
 func (t *transport) handleDispatch(w http.ResponseWriter, r *http.Request) {
@@ -57,10 +60,11 @@ func (t *transport) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := Dispatch{
-		Agent:      r.PathValue("name"),
-		Instance:   InstanceID(r.PathValue("id")),
-		Session:    body.Session,
-		DispatchID: body.DispatchID,
+		Agent:           r.PathValue("name"),
+		Instance:        InstanceID(r.PathValue("id")),
+		Session:         body.Session,
+		DispatchID:      body.DispatchID,
+		ExecutionBudget: body.ExecutionBudget,
 		Message: DispatchMessage{
 			Kind:          body.Kind,
 			Body:          body.Body,
@@ -89,6 +93,20 @@ func (t *transport) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (t *transport) handleCancel(w http.ResponseWriter, r *http.Request) {
+	result, err := t.rt.Cancel(r.Context(), CancelInput{SubmissionID: r.PathValue("submissionId")})
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, result)
+	case errors.Is(err, ErrSubmissionNotFound):
+		writeError(w, http.StatusNotFound, err)
+	case errors.Is(err, ErrClaimLost):
+		writeError(w, http.StatusConflict, err)
+	default:
+		writeError(w, http.StatusInternalServerError, err)
+	}
 }
 
 func (t *transport) handleStream(w http.ResponseWriter, r *http.Request) {

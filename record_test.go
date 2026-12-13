@@ -2,9 +2,67 @@ package harness
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
+
+	pi "github.com/dev-resolute/resolute-agent-core-go"
 )
+
+type fakeRunStore struct {
+	Store
+	recs []Record
+}
+
+func (s *fakeRunStore) AppendRecords(_ context.Context, _ string, recs []Record) error {
+	s.recs = append(s.recs, recs...)
+	return nil
+}
+
+func TestToolOutcomeDurationIsExact(t *testing.T) {
+	store := &fakeRunStore{}
+	rt := &Runtime{store: store, appendSub: make(chan struct{})}
+	base := time.Unix(1_700_000_000, 0)
+	clockReads := 0
+	run := &submissionRun{
+		rt:   rt,
+		conv: Conversation{ID: "conv-1", Key: SessionKey{Session: "default"}},
+		sub:  Submission{ID: "sub-1", AttemptID: "attempt-1"},
+		now: func() time.Time {
+			clockReads++
+			if clockReads == 1 {
+				return base
+			}
+			return base.Add(42*time.Millisecond + 999*time.Microsecond)
+		},
+	}
+	tool := pi.NewTool(pi.Tool[struct{}]{
+		Name: "clocked", Description: "clocked",
+		Execute: func(context.Context, struct{}) (pi.ToolResult, error) {
+			return pi.ToolResult{Content: "done"}, nil
+		},
+	})
+	wrapped := run.interceptedTools([]pi.RegisteredTool{tool})
+	if _, err := wrapped[0].Execute(context.Background(), "call-1", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if err := run.consumeEvent(context.Background(), pi.ToolCallEndEvent{
+		CallID: "call-1", ToolName: "clocked", Result: pi.ToolResult{Content: "done"},
+	}); err != nil {
+		t.Fatalf("consumeEvent: %v", err)
+	}
+	if len(store.recs) != 1 || store.recs[0].Kind != KindToolOutcome {
+		t.Fatalf("records = %+v, want one tool_outcome", store.recs)
+	}
+	var payload ToolOutcomePayload
+	if err := store.recs[0].DecodePayload(&payload); err != nil {
+		t.Fatalf("DecodePayload: %v", err)
+	}
+	if payload.DurationMs == nil || *payload.DurationMs != 42 {
+		t.Fatalf("durationMs = %v, want exactly 42", payload.DurationMs)
+	}
+}
 
 // TestTaskSpawnedPayloadRoundTrip pins the task_spawned record schema
 // (HARNESS-15): envelope kind plus a full payload field round trip through

@@ -86,8 +86,8 @@ type SubmissionWait struct {
 // every state transition an atomic CAS on the expected prior state.
 type SubmissionStore interface {
 	// AdmitSubmission durably admits sub. Re-admitting the same ID with an
-	// identical Input returns the previously stored submission; a different
-	// Input returns ErrDispatchConflict.
+	// identical Input and ExecutionBudget returns the previously stored
+	// submission; a difference in either returns ErrDispatchConflict.
 	AdmitSubmission(ctx context.Context, sub Submission) (Submission, error)
 	// GetSubmission returns the submission by id, or ErrSubmissionNotFound.
 	GetSubmission(ctx context.Context, id string) (Submission, error)
@@ -141,8 +141,9 @@ type SubmissionStore interface {
 	// CancelSubmission transitions a queued or waiting submission straight to
 	// settled (no attempt ever completes it), recording reason into
 	// LastError, and reports wasRunning=false. A running submission instead
-	// gets CancelRequested=true and wasRunning=true with no status change —
-	// the owning coordinator cancels the run context and settles it. Cancel
+	// gets CancelRequested=true and wasRunning=true with no status change; its
+	// first cancel reason is retained in LastError for recovery, and the owning
+	// coordinator cancels the run context and settles it. Cancel
 	// against a terminalizing or settled submission returns ErrClaimLost
 	// (already terminal).
 	CancelSubmission(ctx context.Context, submissionID, reason string) (wasRunning bool, err error)

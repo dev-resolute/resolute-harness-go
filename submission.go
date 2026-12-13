@@ -35,18 +35,19 @@ const (
 // leasing, attempts, and settlement. Its ID is the dispatch id and therefore
 // the idempotency key.
 type Submission struct {
-	ID             string           `json:"id"`
-	SessionKey     SessionKey       `json:"sessionKey"`
-	ConversationID string           `json:"conversationId"`
-	Status         SubmissionStatus `json:"status"`
-	Input          DispatchMessage  `json:"input"`
-	AttemptCount   int              `json:"attemptCount"`
-	AttemptID      string           `json:"attemptId,omitempty"`
-	OwnerID        string           `json:"ownerId,omitempty"`
-	LeaseExpiresAt time.Time        `json:"leaseExpiresAt,omitzero"`
+	ID              string           `json:"id"`
+	SessionKey      SessionKey       `json:"sessionKey"`
+	ConversationID  string           `json:"conversationId"`
+	Status          SubmissionStatus `json:"status"`
+	Input           DispatchMessage  `json:"input"`
+	ExecutionBudget ExecutionBudget  `json:"executionBudget"`
+	AttemptCount    int              `json:"attemptCount"`
+	AttemptID       string           `json:"attemptId,omitempty"`
+	OwnerID         string           `json:"ownerId,omitempty"`
+	LeaseExpiresAt  time.Time        `json:"leaseExpiresAt,omitzero"`
 	// LastError is the most recent run error recorded when an attempt was
-	// released for retry. It survives re-claims so a budget-exhaustion
-	// settlement can name the underlying failure (HARNESS-12).
+	// released for retry, or the first reason a running submission was flagged
+	// for cancellation. It survives re-claims for terminal error reporting.
 	LastError string    `json:"lastError,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 	// ParentSubmissionID/ParentCallID link a child submission to the task
@@ -62,7 +63,7 @@ type Submission struct {
 	PendingResume bool `json:"pendingResume,omitempty"`
 	// WaitUntil bounds the wait when SubagentLimits.MaxWait is set; zero = unbounded.
 	WaitUntil time.Time `json:"waitUntil,omitzero"`
-	// CancelRequested asks the owning coordinator to cancel the attempt at
-	// the next turn boundary (orphan cascade).
+	// CancelRequested asks the owning coordinator to interrupt the attempt
+	// (operator cancellation, orphan cascade, or wait expiry).
 	CancelRequested bool `json:"cancelRequested,omitempty"`
 }

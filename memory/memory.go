@@ -99,17 +99,54 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.subs[sub.ID]; ok {
-		if !sameInput(existing.Input, sub.Input) {
+		if !sameInput(existing.Input, sub.Input) || !sameBudget(existing.ExecutionBudget, sub.ExecutionBudget) {
 			return harness.Submission{}, harness.ErrDispatchConflict
 		}
-		return existing, nil
+		return cloneSubmission(existing), nil
 	}
+	sub = cloneSubmission(sub)
 	s.subs[sub.ID] = sub
 	s.subOrder = append(s.subOrder, sub.ID)
-	return sub, nil
+	return cloneSubmission(sub), nil
+}
+
+// cloneSubmission keeps the pointer-bearing effective budget frozen at the
+// memory-store boundary and prevents reads from exposing mutable aliases.
+func cloneSubmission(sub harness.Submission) harness.Submission {
+	budget := sub.ExecutionBudget
+	if budget.MaxTurns != nil {
+		v := *budget.MaxTurns
+		budget.MaxTurns = &v
+	}
+	if budget.MaxToolCalls != nil {
+		v := *budget.MaxToolCalls
+		budget.MaxToolCalls = &v
+	}
+	if budget.MaxDurationSeconds != nil {
+		v := *budget.MaxDurationSeconds
+		budget.MaxDurationSeconds = &v
+	}
+	if budget.MaxTokens != nil {
+		v := *budget.MaxTokens
+		budget.MaxTokens = &v
+	}
+	sub.ExecutionBudget = budget
+	return sub
 }
 
 func sameInput(a, b harness.DispatchMessage) bool {
+	aj, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bj, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(aj, bj)
+}
+
+func sameBudget(a, b harness.ExecutionBudget) bool {
 	aj, err := json.Marshal(a)
 	if err != nil {
 		return false
@@ -130,7 +167,7 @@ func (s *Store) GetSubmission(ctx context.Context, id string) (harness.Submissio
 	if !ok {
 		return harness.Submission{}, harness.ErrSubmissionNotFound
 	}
-	return sub, nil
+	return cloneSubmission(sub), nil
 }
 
 // ListRunnable implements the corresponding harness.Store method; semantics
@@ -153,7 +190,7 @@ func (s *Store) ListRunnable(ctx context.Context) ([]harness.Submission, error) 
 		}
 		seen[key] = true // this is the session head, runnable or busy
 		if sub.Status == harness.StatusQueued {
-			out = append(out, sub)
+			out = append(out, cloneSubmission(sub))
 		}
 	}
 	return out, nil
@@ -191,7 +228,7 @@ func (s *Store) ClaimSubmission(ctx context.Context, claim harness.SubmissionCla
 	sub.PendingResume = false
 	s.subs[sub.ID] = sub
 	sub.PendingResume = pendingResume
-	return sub, nil
+	return cloneSubmission(sub), nil
 }
 
 // ListByStatus implements the corresponding harness.Store method; semantics
@@ -202,7 +239,7 @@ func (s *Store) ListByStatus(ctx context.Context, status harness.SubmissionStatu
 	var out []harness.Submission
 	for _, id := range s.subOrder {
 		if sub := s.subs[id]; sub.Status == status {
-			out = append(out, sub)
+			out = append(out, cloneSubmission(sub))
 		}
 	}
 	return out, nil
@@ -256,7 +293,7 @@ func (s *Store) ListExpiredLeases(ctx context.Context, now time.Time) ([]harness
 	for _, id := range s.subOrder {
 		sub := s.subs[id]
 		if sub.Status == harness.StatusRunning && !sub.LeaseExpiresAt.After(now) {
-			out = append(out, sub)
+			out = append(out, cloneSubmission(sub))
 		}
 	}
 	return out, nil
@@ -333,7 +370,7 @@ func (s *Store) ListChildSubmissions(ctx context.Context, parentSubmissionID str
 	var out []harness.Submission
 	for _, id := range s.subOrder {
 		if sub := s.subs[id]; sub.ParentSubmissionID == parentSubmissionID {
-			out = append(out, sub)
+			out = append(out, cloneSubmission(sub))
 		}
 	}
 	return out, nil
@@ -348,7 +385,7 @@ func (s *Store) ListExpiredWaits(ctx context.Context, now time.Time) ([]harness.
 	for _, id := range s.subOrder {
 		sub := s.subs[id]
 		if sub.Status == harness.StatusWaiting && !sub.WaitUntil.IsZero() && !sub.WaitUntil.After(now) {
-			out = append(out, sub)
+			out = append(out, cloneSubmission(sub))
 		}
 	}
 	return out, nil
@@ -372,6 +409,9 @@ func (s *Store) CancelSubmission(ctx context.Context, submissionID, reason strin
 		s.subs[sub.ID] = sub
 		return false, nil
 	case harness.StatusRunning:
+		if !sub.CancelRequested {
+			sub.LastError = reason
+		}
 		sub.CancelRequested = true
 		s.subs[sub.ID] = sub
 		return true, nil

@@ -32,6 +32,11 @@ var errLeaseLost = errors.New("lease lost to another attempt")
 // (cooperative halt at a turn boundary).
 var errDeadlineHalted = errors.New("durability timeout reached mid-run")
 
+// errOperatorCancelled interrupts an active attempt after Runtime.Cancel.
+var errOperatorCancelled = errors.New("operator cancellation requested")
+
+const operatorCancelMessage = "cancelled by operator"
+
 // errParentCancelled cancels a run whose parent settled terminally — the
 // orphan cascade (HARNESS-15) interrupts the orphaned child's attempt.
 var errParentCancelled = errors.New("parent settled; orphaned run cancelled")
@@ -63,6 +68,35 @@ type transientRunError struct{ err error }
 func (e *transientRunError) Error() string { return "transient model error: " + e.err.Error() }
 func (e *transientRunError) Unwrap() error { return e.err }
 
+type budgetError struct {
+	code     SettledErrorCode
+	metadata BudgetMetadata
+}
+
+func (e *budgetError) Error() string {
+	if e.metadata.Observed == nil {
+		return fmt.Sprintf("%s: trustworthy token usage is unavailable", e.code)
+	}
+	return fmt.Sprintf("%s: %s limit %d, observed %d",
+		e.code, e.metadata.Field, e.metadata.Limit, *e.metadata.Observed)
+}
+
+func (e *budgetError) payload() SettledPayload {
+	metadata := e.metadata
+	return SettledPayload{Status: SettledFailed, Error: e.Error(), ErrorCode: e.code, Metadata: &metadata}
+}
+
+func newBudgetError(code SettledErrorCode, field string, limit int, observed int) *budgetError {
+	return &budgetError{code: code, metadata: BudgetMetadata{Field: field, Limit: limit, Observed: &observed}}
+}
+
+func unavailableTokensError(limit int) *budgetError {
+	return &budgetError{
+		code:     SettledErrBudgetUnavailableTokens,
+		metadata: BudgetMetadata{Field: "maxTokens", Limit: limit},
+	}
+}
+
 // coordinator runs the claim loop: it reconciles interrupted work, leases
 // runnable submissions, and drives their sessions. One per Runtime process
 // (v1; multi-node is a store adapter concern, ADR-0010).
@@ -78,6 +112,20 @@ type coordinator struct {
 	// (v1 single-process; multi-node fencing is deferred, ADR-0010).
 	runsMu sync.Mutex
 	runs   map[string]context.CancelCauseFunc
+}
+
+func operatorCancelPayload() SettledPayload {
+	return SettledPayload{Status: SettledFailed, Error: operatorCancelMessage, ErrorCode: SettledErrCancelledByOperator}
+}
+
+func cancelRequestedPayload(reason string) SettledPayload {
+	if reason == operatorCancelMessage {
+		return operatorCancelPayload()
+	}
+	if reason == "parent wait expired" {
+		return SettledPayload{Status: SettledFailed, Error: "cancelled: parent wait expired", ErrorCode: SettledErrCancelled}
+	}
+	return SettledPayload{Status: SettledFailed, Error: "cancelled: parent settled", ErrorCode: SettledErrCancelled}
 }
 
 func newCoordinator(rt *Runtime) *coordinator {
@@ -135,6 +183,25 @@ func (c *coordinator) reconcile(ctx context.Context) {
 			c.rt.logger.Error("reconcile terminalizing submission", "submission", sub.ID, "error", err)
 		}
 	}
+
+	// Out-of-band operator cancellation settles queued/waiting rows before
+	// their canonical append. Repair a crash or store failure in that window
+	// during startup, without requiring another Cancel call.
+	settled, err := c.rt.store.ListByStatus(ctx, StatusSettled)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.rt.logger.Error("reconcile: list settled", "error", err)
+		}
+		return
+	}
+	for _, sub := range settled {
+		if sub.LastError != operatorCancelMessage {
+			continue
+		}
+		if err := c.settleCancelledSubmission(ctx, sub, operatorCancelPayload()); err != nil {
+			c.rt.logger.Error("reconcile cancelled settled submission", "submission", sub.ID, "error", err)
+		}
+	}
 }
 
 // finalizeInterrupted completes settlement for a submission that crashed
@@ -142,6 +209,9 @@ func (c *coordinator) reconcile(ctx context.Context) {
 // is honored; otherwise the outcome is unknowable and the submission settles
 // failed with the indeterminate code.
 func (c *coordinator) finalizeInterrupted(ctx context.Context, sub Submission) error {
+	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
+		return err
+	}
 	effective, err := c.appendSettledRecordOnce(ctx, sub, SettledPayload{
 		Status:    SettledFailed,
 		Error:     "process crashed during settlement; run outcome unknown",
@@ -197,18 +267,22 @@ func (c *coordinator) reclaimExpired(ctx context.Context) {
 		}
 		if err == nil {
 			if sub.CancelRequested {
-				// Flagged for cancel (orphan cascade or wait expiry) but the
-				// owner's run cancel never landed. Release moved the row to
-				// queued; cancel settles it outright. No interleaved claim can
-				// win between the two v1-single-process: reclaim runs on the
-				// claim-loop goroutine.
-				if _, cerr := c.rt.store.CancelSubmission(ctx, sub.ID, "cancelled: parent settled"); cerr != nil {
+				// Flagged for cancel but the owner's run cancel never landed.
+				// Release moved the row to queued; cancel settles it outright.
+				// Preserve the durable first-cancel reason across this transition.
+				reason := sub.LastError
+				if reason == "" {
+					reason = "parent settled"
+				}
+				if _, cerr := c.rt.store.CancelSubmission(ctx, sub.ID, reason); cerr != nil {
 					// The row stays queued and flagged; the claim path
 					// (runSubmission) settles it instead.
 					c.rt.logger.Error("cancel reclaimed flagged submission", "submission", sub.ID, "error", cerr)
 					continue
 				}
-				c.settleCancelledChild(ctx, sub)
+				if err := c.settleCancelledSubmission(ctx, sub, cancelRequestedPayload(reason)); err != nil {
+					c.rt.logger.Error("settle cancelled reclaimed submission", "submission", sub.ID, "error", err)
+				}
 				continue
 			}
 			c.rt.logger.Info("reclaimed expired lease", "submission", sub.ID, "deadOwner", sub.OwnerID)
@@ -521,36 +595,62 @@ func (c *coordinator) release(sessionKey string) {
 // budgets, heartbeat, agent run, settlement or release.
 func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 	logger := c.rt.logger.With("submission", sub.ID, "session", sub.SessionKey.String(), "attempt", sub.AttemptID)
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	settleEarlyFailure := func(err error) {
+		payload := SettledPayload{Status: SettledFailed, Error: err.Error(), ErrorCode: SettledErrRunFailed}
+		var budgetErr *budgetError
+		if errors.As(err, &budgetErr) || errors.As(context.Cause(runCtx), &budgetErr) {
+			payload = budgetErr.payload()
+		}
+		c.settleAndNotify(ctx, sub, payload, logger)
+	}
 
-	// A row claimed with CancelRequested was flagged by the orphan cascade
-	// (or wait expiry) but its run cancel never landed — a shutdown
-	// released the flagged row, or the cascade found no registered run.
-	// Honor the flag: settle cancelled and never drive the attempt.
-	//
-	// The reason is approximate: CancelSubmission doesn't persist the
-	// cancel reason for running rows, so a flag from expireWait ("parent
-	// wait expired") also settles here — and at the post-register re-check
-	// and reclaim below — as "cancelled: parent settled" /
-	// cancelled_by_parent. Recording the true provenance needs a store
-	// change (the reason carried on the row); out of scope.
+	var executionDeadline time.Time
+	var executionStarted time.Time
+	if maxSeconds := sub.ExecutionBudget.MaxDurationSeconds; maxSeconds != nil {
+		attempts, err := c.rt.store.ListAttempts(ctx, sub.ID)
+		if err != nil {
+			settleEarlyFailure(fmt.Errorf("list attempts for execution duration: %w", err))
+			return
+		}
+		if len(attempts) > 0 {
+			executionStarted = attempts[0].StartedAt
+			for _, attempt := range attempts[1:] {
+				if attempt.StartedAt.Before(executionStarted) {
+					executionStarted = attempt.StartedAt
+				}
+			}
+		} else {
+			executionStarted = time.Now()
+		}
+		executionDeadline = executionStarted.Add(time.Duration(*maxSeconds) * time.Second)
+		timer := time.AfterFunc(time.Until(executionDeadline), func() {
+			observed := int(time.Since(executionStarted) / time.Second)
+			cancelRun(newBudgetError(SettledErrBudgetDuration, "maxDurationSeconds", *maxSeconds, observed))
+		})
+		defer timer.Stop()
+	}
+
+	if err := c.reconcileSubmissionTurns(runCtx, sub); err != nil {
+		settleEarlyFailure(err)
+		return
+	}
+
+	// A row claimed with CancelRequested was flagged but its run cancel never
+	// landed. Honor the durable first-cancel reason and never drive the attempt.
 	if sub.CancelRequested {
-		c.settleAndNotify(ctx, sub, SettledPayload{
-			Status:    SettledFailed,
-			Error:     "cancelled: parent settled",
-			ErrorCode: SettledErrCancelled,
-		}, logger)
+		c.settleAndNotify(ctx, sub, cancelRequestedPayload(sub.LastError), logger)
 		return
 	}
 
 	def := c.rt.agents[sub.SessionKey.Agent]
-	cfg, err := def.Initialize(ctx, sub.SessionKey.Instance, c.rt.env)
+	cfg, err := def.Initialize(runCtx, sub.SessionKey.Instance, c.rt.env)
 	if err == nil {
 		err = cfg.validate()
 	}
 	if err != nil {
-		c.settleAndNotify(ctx, sub, SettledPayload{
-			Status: SettledFailed, Error: err.Error(), ErrorCode: SettledErrRunFailed,
-		}, logger)
+		settleEarlyFailure(err)
 		return
 	}
 
@@ -586,8 +686,14 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		return
 	}
 
-	runCtx, cancelRun := context.WithCancelCause(ctx)
-	defer cancelRun(nil)
+	if !executionDeadline.IsZero() && !time.Now().Before(executionDeadline) {
+		observed := int(time.Since(executionStarted) / time.Second)
+		c.settleAndNotify(ctx, sub, newBudgetError(
+			SettledErrBudgetDuration, "maxDurationSeconds", *sub.ExecutionBudget.MaxDurationSeconds, observed,
+		).payload(), logger)
+		return
+	}
+
 	// Register the run's cancel so the orphan cascade can interrupt it when
 	// this submission's parent settles; deleted on exit.
 	c.runsMu.Lock()
@@ -604,17 +710,13 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 	// above and the cascade's registry lookup. Re-read the row now that
 	// the registry covers us; if the flag landed in the gap, settle
 	// cancelled without driving.
-	fresh, err := c.rt.store.GetSubmission(ctx, sub.ID)
+	fresh, err := c.rt.store.GetSubmission(runCtx, sub.ID)
 	if err != nil {
 		// The heartbeat's lease renewal and the reclaim remain as
 		// backstops if this read fails.
 		logger.Warn("post-register cancel re-check", "error", err)
 	} else if fresh.CancelRequested {
-		c.settleAndNotify(ctx, sub, SettledPayload{
-			Status:    SettledFailed,
-			Error:     "cancelled: parent settled",
-			ErrorCode: SettledErrCancelled,
-		}, logger)
+		c.settleAndNotify(ctx, sub, cancelRequestedPayload(fresh.LastError), logger)
 		return
 	}
 	heartbeatDone := c.startHeartbeat(runCtx, sub, cancelRun, logger)
@@ -629,13 +731,28 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 	cancelRun(nil)
 	<-heartbeatDone
 
+	// cancelRun(nil) cannot be replaced by a later cancellation cause. Re-read
+	// the durable flag after completion so a cancellation that won the store
+	// race still owns the outcome. Lease loss and an earlier execution-budget
+	// cause or returned outcome retain their existing precedence below.
+	afterAttempt, afterAttemptErr := c.rt.store.GetSubmission(context.WithoutCancel(runCtx), sub.ID)
+	if afterAttemptErr != nil {
+		logger.Warn("post-attempt cancel re-check", "error", afterAttemptErr)
+	}
+
 	var invalid *resultInvalidError
 	var transient *transientRunError
+	var budgetErr *budgetError
 	switch {
 	case errors.Is(context.Cause(runCtx), errLeaseLost):
 		// Another attempt owns the submission now; ours must not settle or
 		// release.
 		logger.Warn("lease lost mid-run; abandoning attempt")
+	case afterAttempt.CancelRequested &&
+		!errors.As(context.Cause(runCtx), &budgetErr) && !errors.As(runErr, &budgetErr):
+		c.settleAndNotify(ctx, sub, cancelRequestedPayload(afterAttempt.LastError), logger)
+	case errors.Is(context.Cause(runCtx), errOperatorCancelled):
+		c.settleAndNotify(ctx, sub, operatorCancelPayload(), logger)
 	case errors.Is(context.Cause(runCtx), errParentCancelled):
 		// The orphan cascade cancelled the run (the parent settled
 		// terminally): settle cancelled — distinct from the shutdown arm
@@ -672,6 +789,8 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 			Error:     fmt.Sprintf("durability timeout exceeded mid-run (budget %s)", timeout),
 			ErrorCode: SettledErrTimeout,
 		}, logger)
+	case errors.As(runErr, &budgetErr) || errors.As(context.Cause(runCtx), &budgetErr):
+		c.settleAndNotify(ctx, sub, budgetErr.payload(), logger)
 	case errors.As(runErr, &transient):
 		// Budgeted backoff retry: sleep, release, and let the claim path
 		// re-attempt. The consecutive-failure count is the durable
@@ -839,17 +958,28 @@ func (c *coordinator) cancelLiveRun(childID string, cause error) {
 // settle path. The wake inside appendSettledRecordOnce is a guarded no-op:
 // the parent is settled by now.
 func (c *coordinator) settleCancelledChild(ctx context.Context, ch Submission) {
-	effective, err := c.appendSettledRecordOnce(ctx, ch, SettledPayload{
-		Status:    SettledFailed,
-		Error:     "cancelled: parent settled",
-		ErrorCode: SettledErrCancelled,
-	})
-	if err != nil {
+	if err := c.settleCancelledSubmission(ctx, ch, cancelRequestedPayload(ch.LastError)); err != nil {
 		c.rt.logger.Error("settle cancelled child", "child", ch.ID, "error", err)
-		return
 	}
-	c.rt.observe(SubmissionSettledEvent{Correlation: ch.correlation(), Payload: effective})
+}
+
+// settleCancelledSubmission lands the terminal record for a row already moved
+// to settled by CancelSubmission, then publishes settlement and applies the
+// same orphan policy as attempt-owned settlement.
+func (c *coordinator) settleCancelledSubmission(ctx context.Context, sub Submission, payload SettledPayload) error {
+	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
+		return err
+	}
+	effective, err := c.appendSettledRecordOnce(ctx, sub, payload)
+	if err != nil {
+		return err
+	}
+	c.rt.observe(SubmissionSettledEvent{Correlation: sub.correlation(), Payload: effective})
 	c.rt.notifySettled()
+	if c.rt.limits.OnParentTerminal == CancelChildren {
+		c.cancelChildren(ctx, sub)
+	}
+	return nil
 }
 
 // driveAttempt runs the agent for one attempt, returning the validated
@@ -861,11 +991,13 @@ func (c *coordinator) driveAttempt(ctx context.Context, sub Submission, cfg Agen
 		return nil, false, fmt.Errorf("resolve conversation for %s: %w", sub.SessionKey, err)
 	}
 	run := &submissionRun{
-		rt:       c.rt,
-		sub:      sub,
-		conv:     conv,
-		cfg:      cfg,
-		deadline: deadline,
+		rt:            c.rt,
+		sub:           sub,
+		conv:          conv,
+		cfg:           cfg,
+		deadline:      deadline,
+		now:           time.Now,
+		toolDurations: make(map[string]int64),
 	}
 	if err := run.drive(ctx); err != nil {
 		return nil, false, err
@@ -958,6 +1090,12 @@ func (c *coordinator) appendSettledRecordOnce(ctx context.Context, sub Submissio
 	return effective, nil
 }
 
+type openTurnState struct {
+	start        Record
+	startDurable bool
+	end          *Record
+}
+
 // submissionRun is the session engine for one attempt: it owns the pi.Agent,
 // authors canonical records from the event stream, and tracks turn
 // correlation.
@@ -968,9 +1106,17 @@ type submissionRun struct {
 	cfg      AgentRuntimeConfig
 	deadline time.Time
 
-	mu     sync.Mutex
-	turnID string
-	halted bool
+	mu               sync.Mutex
+	turnID           string
+	halted           bool
+	now              func() time.Time
+	toolDurations    map[string]int64
+	openTurn         *openTurnState
+	turnsStarted     int
+	toolCallsStarted int
+	totalTokens      int
+	budgetHalt       *budgetError
+	terminated       bool
 
 	// lastAssistantText is the most recent completed assistant text message
 	// — the candidate for structured-result validation.
@@ -1005,6 +1151,105 @@ type submissionRun struct {
 	deltaFirstAt time.Time
 }
 
+// loadExecutionBudget rebuilds started-work and token accounting from this
+// submission's canonical history before a new or recovered attempt runs.
+func (r *submissionRun) loadExecutionBudget(ctx context.Context) error {
+	budget := r.sub.ExecutionBudget
+	if budget.MaxTurns == nil && budget.MaxToolCalls == nil && budget.MaxTokens == nil {
+		return nil
+	}
+	recs, err := r.rt.store.ReadRecords(ctx, r.conv.ID, "")
+	if err != nil {
+		return fmt.Errorf("read records for execution budget: %w", err)
+	}
+	for _, rec := range recs {
+		if rec.SubmissionID != r.sub.ID {
+			continue
+		}
+		switch rec.Kind {
+		case KindTurnStarted:
+			r.turnsStarted++
+		case KindAssistantToolCall:
+			r.toolCallsStarted++
+		case KindTurnEnded:
+			if budget.MaxTokens == nil {
+				continue
+			}
+			var payload TurnEndedPayload
+			if err := rec.DecodePayload(&payload); err != nil {
+				return fmt.Errorf("decode turn_ended for execution budget: %w", err)
+			}
+			if payload.Usage == nil {
+				return unavailableTokensError(*budget.MaxTokens)
+			}
+			r.totalTokens += usageTotal(*payload.Usage)
+		case KindCompaction:
+			if budget.MaxTokens == nil {
+				continue
+			}
+			var payload CompactionPayload
+			if err := rec.DecodePayload(&payload); err != nil {
+				return fmt.Errorf("decode compaction for execution budget: %w", err)
+			}
+			if payload.Usage == nil {
+				return unavailableTokensError(*budget.MaxTokens)
+			}
+			r.totalTokens += usageTotal(*payload.Usage)
+		}
+	}
+	return nil
+}
+
+func usageTotal(usage pi.Usage) int {
+	return usage.InputTokens + usage.CacheReadTokens + usage.CacheWriteTokens + usage.OutputTokens + usage.ThinkingTokens
+}
+
+func (r *submissionRun) accountModelCall(usage *pi.Usage) *budgetError {
+	maxTokens := r.sub.ExecutionBudget.MaxTokens
+	if maxTokens == nil {
+		return nil
+	}
+	if usage == nil {
+		return unavailableTokensError(*maxTokens)
+	}
+	r.mu.Lock()
+	r.totalTokens += usageTotal(*usage)
+	total := r.totalTokens
+	r.mu.Unlock()
+	if total > *maxTokens {
+		return newBudgetError(SettledErrBudgetTokens, "maxTokens", *maxTokens, total)
+	}
+	return nil
+}
+
+func (r *submissionRun) checkTurnBudget() *budgetError {
+	maxTurns := r.sub.ExecutionBudget.MaxTurns
+	if maxTurns == nil {
+		return nil
+	}
+	r.mu.Lock()
+	started := r.turnsStarted
+	r.mu.Unlock()
+	if started >= *maxTurns {
+		return newBudgetError(SettledErrBudgetTurns, "maxTurns", *maxTurns, started+1)
+	}
+	return nil
+}
+
+func (r *submissionRun) startToolCall() *budgetError {
+	maxCalls := r.sub.ExecutionBudget.MaxToolCalls
+	if maxCalls == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.toolCallsStarted >= *maxCalls {
+		return newBudgetError(SettledErrBudgetToolCalls, "maxToolCalls", *maxCalls, r.toolCallsStarted+1)
+	}
+	r.toolCallsStarted++
+	return nil
+}
+
 func (r *submissionRun) currentTurnID() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1015,6 +1260,92 @@ func (r *submissionRun) setTurnID(id string) {
 	r.mu.Lock()
 	r.turnID = id
 	r.mu.Unlock()
+}
+
+func (r *submissionRun) appendTurnStart(ctx context.Context, turn int) error {
+	if err := r.checkTurnBudget(); err != nil {
+		return err
+	}
+	r.setTurnID(newULID())
+	rec := r.record(KindTurnStarted, &TurnStartedPayload{Turn: turn})
+	r.mu.Lock()
+	r.openTurn = &openTurnState{start: rec}
+	r.mu.Unlock()
+	r.rt.observe(TurnStartedEvent{Correlation: r.correlation(), Turn: turn})
+	if err := r.append(ctx, rec); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.openTurn.startDurable = true
+	r.turnsStarted++
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *submissionRun) appendTurnEnd(ctx context.Context, event pi.TurnEndEvent) error {
+	if err := r.flushDeltas(ctx); err != nil {
+		return err
+	}
+	r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: event.Turn})
+	rec := r.record(KindTurnEnded, &TurnEndedPayload{
+		Turn: event.Turn, Usage: event.Usage, Provider: event.Provider, Model: event.Model, StopReason: event.StopReason,
+	})
+	r.mu.Lock()
+	if r.openTurn == nil {
+		r.mu.Unlock()
+		return errors.New("turn end arrived without an open turn")
+	}
+	r.openTurn.end = &rec
+	r.mu.Unlock()
+	if err := r.append(ctx, rec); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.openTurn = nil
+	r.mu.Unlock()
+	return nil
+}
+
+// finalizeOpenTurn closes the current turn on every prompt exit. The start
+// record is retained until durable so a failed lifecycle append cannot leave
+// an end-only pair; end metadata stays unknown when no end event was consumed.
+func (r *submissionRun) finalizeOpenTurn(ctx context.Context) error {
+	r.mu.Lock()
+	open := r.openTurn
+	r.mu.Unlock()
+	if open == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if !open.startDurable {
+		if err := r.append(ctx, open.start); err != nil {
+			return fmt.Errorf("retry turn_started append: %w", err)
+		}
+		r.mu.Lock()
+		open.startDurable = true
+		r.mu.Unlock()
+	}
+	if open.end == nil {
+		var start TurnStartedPayload
+		if err := open.start.DecodePayload(&start); err != nil {
+			return err
+		}
+		rec := r.record(KindTurnEnded, &TurnEndedPayload{Turn: start.Turn})
+		rec.TurnID = open.start.TurnID
+		r.mu.Lock()
+		open.end = &rec
+		r.mu.Unlock()
+	}
+	if err := r.append(ctx, *open.end); err != nil {
+		return fmt.Errorf("finalize turn_ended append: %w", err)
+	}
+	r.mu.Lock()
+	if r.openTurn == open {
+		r.openTurn = nil
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 // correlation snapshots this run's correlation ids for events and OpInfo.
@@ -1071,6 +1402,9 @@ func (r *submissionRun) drive(ctx context.Context) error {
 	if err := r.reconcileDanglingToolCalls(ctx); err != nil {
 		return err
 	}
+	if err := r.loadExecutionBudget(ctx); err != nil {
+		return err
+	}
 	if err := r.appendInputRecord(ctx); err != nil {
 		return err
 	}
@@ -1110,6 +1444,17 @@ func (r *submissionRun) drive(ctx context.Context) error {
 					r.halted = true
 					r.mu.Unlock()
 					return true
+				}
+				// A Tool-bearing turn otherwise auto-continues. Stop before
+				// agent-core polls injections or enters another provider call;
+				// terminate and suspension exits are handled by consumeStream.
+				if c.HadToolCalls {
+					if err := r.checkTurnBudget(); err != nil {
+						r.mu.Lock()
+						r.budgetHalt = err
+						r.mu.Unlock()
+						return true
+					}
 				}
 				return false
 			},
@@ -1168,9 +1513,16 @@ func (r *submissionRun) drive(ctx context.Context) error {
 func (r *submissionRun) runRecovered(ctx context.Context, agent *pi.Agent, promptFn func(context.Context, *pi.Agent) error) error {
 	compactions := 0
 	for {
+		if err := r.checkTurnBudget(); err != nil {
+			return err
+		}
 		err := promptFn(ctx, agent)
 		if err == nil {
 			return nil
+		}
+		var budgetErr *budgetError
+		if errors.As(err, &budgetErr) {
+			return err
 		}
 		if errors.Is(err, errDeadlineHalted) || ctx.Err() != nil {
 			return err
@@ -1186,6 +1538,9 @@ func (r *submissionRun) runRecovered(ctx context.Context, agent *pi.Agent, promp
 		if errors.Is(llm.AsContextOverflow(err), llm.ErrContextOverflow) {
 			if compactions >= overflowCompactRetries {
 				return fmt.Errorf("context overflow persisted after %d compactions: %w", compactions, err)
+			}
+			if err := r.checkTurnBudget(); err != nil {
+				return err
 			}
 			compactions++
 			r.rt.logger.Info("context overflow; compacting and retrying the turn",
@@ -1207,6 +1562,68 @@ func (r *submissionRun) runRecovered(ctx context.Context, agent *pi.Agent, promp
 		}
 		return &transientRunError{err: err}
 	}
+}
+
+func (c *coordinator) reconcileSubmissionTurns(ctx context.Context, sub Submission) error {
+	run := submissionRun{
+		rt: c.rt, sub: sub,
+		conv: Conversation{ID: sub.ConversationID, Key: sub.SessionKey},
+	}
+	return run.reconcileUnmatchedTurns(ctx)
+}
+
+// reconcileUnmatchedTurns closes durable turn_started records whose attempt
+// crashed before turn_ended landed. Existing pairs win, so reclaim and later
+// conversation drives are idempotent; unknown end metadata remains omitted.
+func (r *submissionRun) reconcileUnmatchedTurns(ctx context.Context) error {
+	recs, err := r.rt.store.ReadRecords(ctx, r.conv.ID, "")
+	if err != nil {
+		return fmt.Errorf("read records for turn reconciliation: %w", err)
+	}
+	ended := make(map[string]bool)
+	seen := make(map[string]bool)
+	var starts []Record
+	for _, rec := range recs {
+		switch rec.Kind {
+		case KindTurnStarted:
+			if rec.TurnID != "" && !seen[rec.TurnID] {
+				seen[rec.TurnID] = true
+				starts = append(starts, rec)
+			}
+		case KindTurnEnded:
+			ended[rec.TurnID] = true
+		}
+	}
+	var synthesized []Record
+	for _, start := range starts {
+		if ended[start.TurnID] {
+			continue
+		}
+		var payload TurnStartedPayload
+		if err := start.DecodePayload(&payload); err != nil {
+			return fmt.Errorf("decode turn_started for reconciliation: %w", err)
+		}
+		synthesized = append(synthesized, Record{
+			RecordEnvelope: RecordEnvelope{
+				ID:             newULID(),
+				Kind:           KindTurnEnded,
+				ConversationID: start.ConversationID,
+				Session:        start.Session,
+				SubmissionID:   start.SubmissionID,
+				TurnID:         start.TurnID,
+				AttemptID:      start.AttemptID,
+				Time:           time.Now(),
+			},
+			Payload: mustPayload(&TurnEndedPayload{Turn: payload.Turn}),
+		})
+	}
+	if len(synthesized) == 0 {
+		return nil
+	}
+	if err := r.append(ctx, synthesized...); err != nil {
+		return fmt.Errorf("append reconciled turn records: %w", err)
+	}
+	return nil
 }
 
 // reconcileDanglingToolCalls appends a synthesized error tool_outcome for
@@ -1384,15 +1801,31 @@ func (r *submissionRun) promptOnce(ctx context.Context, agent *pi.Agent, msg pi.
 // consumeStream drains one prompt or resume stream into canonical records
 // and maps the terminal result: halt, interruption, suspension.
 func (r *submissionRun) consumeStream(ctx context.Context, agent *pi.Agent, op string, stream *pi.EventStream) error {
+	var recordErr error
 	for ev := range stream.Events {
+		if recordErr != nil {
+			// Reliable lifecycle delivery requires draining even after an append
+			// failure. Discard the aborted attempt's remaining events; the retained
+			// open turn is finalized below and the storage error fails the run.
+			continue
+		}
 		if err := r.consumeEvent(ctx, ev); err != nil {
-			// Record authoring must not lose events silently; stop the run.
+			recordErr = err
 			agent.Stop()
 			r.rt.logger.Error("author record from event", "submission", r.sub.ID, "error", err)
 		}
 	}
-	if err := r.flushDeltas(ctx); err != nil {
-		r.rt.logger.Error("flush trailing deltas", "submission", r.sub.ID, "error", err)
+	if recordErr == nil {
+		if err := r.flushDeltas(ctx); err != nil {
+			recordErr = err
+			r.rt.logger.Error("flush trailing deltas", "submission", r.sub.ID, "error", err)
+		}
+	}
+	if err := r.finalizeOpenTurn(ctx); err != nil {
+		return fmt.Errorf("%s: finalize open turn: %w", op, err)
+	}
+	if recordErr != nil {
+		return fmt.Errorf("%s: %w", op, recordErr)
 	}
 	result := <-stream.Done
 	if result.Err != nil {
@@ -1400,9 +1833,14 @@ func (r *submissionRun) consumeStream(ctx context.Context, agent *pi.Agent, op s
 	}
 	r.mu.Lock()
 	halted := r.halted
+	budgetHalt := r.budgetHalt
+	terminated := r.terminated
 	r.mu.Unlock()
 	if halted {
 		return errDeadlineHalted
+	}
+	if budgetHalt != nil && !terminated && !result.Suspended {
+		return budgetHalt
 	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("run interrupted: %w", context.Cause(ctx))
@@ -1438,6 +1876,9 @@ func (r *submissionRun) validateResultLoop(ctx context.Context, agent *pi.Agent)
 		}
 		if attempt >= retries {
 			return &resultInvalidError{reason: reason}
+		}
+		if err := r.checkTurnBudget(); err != nil {
+			return err
 		}
 		corrective := correctiveMessage(reason, r.sub.Input.ResultSchema)
 		if err := r.append(ctx, r.record(KindUserMessage, &UserMessagePayload{Body: corrective})); err != nil {
@@ -1489,10 +1930,9 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 		r.rt.observe(DeltaEvent{Correlation: r.correlation(), Kind: KindAssistantThinkingDelta, Text: e.Delta})
 		return r.bufferDelta(ctx, KindAssistantThinkingDelta, e.Delta)
 	case pi.TurnStartEvent:
-		r.setTurnID(newULID())
-		r.rt.observe(TurnStartedEvent{Correlation: r.correlation(), Turn: e.Turn})
+		return r.appendTurnStart(ctx, e.Turn)
 	case pi.TurnEndEvent:
-		r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: e.Turn})
+		return r.appendTurnEnd(ctx, e)
 	case pi.SteerInjectedEvent:
 		return r.appendInjected(ctx, e.Message)
 	case pi.FollowUpInjectedEvent:
@@ -1571,12 +2011,21 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 			r.rt.logger.Warn("suspend result without spawn data; authoring outcome normally",
 				"submission", r.sub.ID, "callId", e.CallID, "tool", e.ToolName)
 		}
+		r.mu.Lock()
+		duration, measured := r.toolDurations[e.CallID]
+		delete(r.toolDurations, e.CallID)
+		r.mu.Unlock()
+		var durationMs *int64
+		if measured {
+			durationMs = &duration
+		}
 		rec := r.record(KindToolOutcome, &ToolOutcomePayload{
-			CallID:   e.CallID,
-			ToolName: e.ToolName,
-			Content:  e.Result.Content,
-			Data:     e.Result.Data,
-			IsError:  e.Result.IsError,
+			CallID:     e.CallID,
+			ToolName:   e.ToolName,
+			Content:    e.Result.Content,
+			Data:       e.Result.Data,
+			IsError:    e.Result.IsError,
+			DurationMs: durationMs,
 		})
 		return r.append(ctx, rec)
 	case pi.MessageEndEvent:
@@ -1603,6 +2052,9 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 // appendInjected authors the canonical record for a steered or followed-up
 // message, so readers see why the run changed course.
 func (r *submissionRun) appendInjected(ctx context.Context, msg pi.Message) error {
+	if err := r.checkTurnBudget(); err != nil {
+		return err
+	}
 	if err := r.flushDeltas(ctx); err != nil {
 		return err
 	}
@@ -1657,10 +2109,10 @@ func (s Submission) correlation() Correlation {
 	}
 }
 
-// interceptedProviders wraps each configured provider so the OpTurn
-// interceptor boundary covers every model round-trip.
+// interceptedProviders wraps providers for OpTurn interception and for
+// started-Tool and cumulative-token enforcement on every model call.
 func (r *submissionRun) interceptedProviders() []llm.LLMProvider {
-	if len(r.rt.interceptors) == 0 {
+	if len(r.rt.interceptors) == 0 && r.sub.ExecutionBudget.MaxToolCalls == nil && r.sub.ExecutionBudget.MaxTokens == nil {
 		return r.cfg.Providers
 	}
 	out := make([]llm.LLMProvider, len(r.cfg.Providers))
@@ -1692,10 +2144,35 @@ func (p *interceptedProvider) Stream(ctx context.Context, req llm.LLMRequest) ll
 		delivered := false
 		err := p.run.rt.intercept(ctx, OpInfo{Kind: OpTurn, Correlation: p.run.correlation()}, func(c context.Context) error {
 			es := p.inner.Stream(c, req)
+			var usage *pi.Usage
+			var budgetErr *budgetError
 			for ev := range es.Events {
+				switch e := ev.(type) {
+				case llm.UsageEvent:
+					if usage == nil {
+						usage = &pi.Usage{}
+					}
+					usage.InputTokens += e.InputTokens
+					usage.CacheReadTokens += e.CacheReadTokens
+					usage.CacheWriteTokens += e.CacheWriteTokens
+					usage.OutputTokens += e.OutputTokens
+					usage.ThinkingTokens += e.ThinkingTokens
+					usage.PromptTokens += e.PromptTokens
+				case llm.ToolCallEndEvent:
+					if err := p.run.startToolCall(); err != nil {
+						budgetErr = err
+						continue
+					}
+				}
 				events <- ev
 			}
 			res := <-es.Done
+			if err := p.run.accountModelCall(usage); err != nil && budgetErr == nil {
+				budgetErr = err
+			}
+			if budgetErr != nil {
+				res.Err = budgetErr
+			}
 			close(events)
 			delivered = true
 			done <- res
@@ -1712,9 +2189,10 @@ func (p *interceptedProvider) Stream(ctx context.Context, req llm.LLMRequest) ll
 }
 
 // interceptedTools wraps each registered tool so the OpTool interceptor
-// boundary covers every execution — including the injected task tool.
+// boundary and exact duration measurement cover every execution — including
+// the injected task tool.
 func (r *submissionRun) interceptedTools(tools []pi.RegisteredTool) []pi.RegisteredTool {
-	if len(r.rt.interceptors) == 0 || len(tools) == 0 {
+	if len(tools) == 0 {
 		return tools
 	}
 	out := make([]pi.RegisteredTool, len(tools))
@@ -1736,12 +2214,48 @@ func (t *interceptedTool) Schema() json.RawMessage { return t.inner.Schema() }
 func (t *interceptedTool) IsSequential() bool      { return t.inner.IsSequential() }
 
 func (t *interceptedTool) Execute(ctx context.Context, callID string, args json.RawMessage) (pi.ToolResult, error) {
+	return t.execute(ctx, callID, args, nil)
+}
+
+// ExecuteStream preserves streaming tools' optional update capability.
+func (t *interceptedTool) ExecuteStream(ctx context.Context, callID string, args json.RawMessage, emit func(pi.ToolResult)) (pi.ToolResult, error) {
+	return t.execute(ctx, callID, args, emit)
+}
+
+// ToolConstrainedSampling preserves the optional provider-sampling capability.
+func (t *interceptedTool) ToolConstrainedSampling() *llm.ConstrainedSampling {
+	if inner, ok := t.inner.(interface {
+		ToolConstrainedSampling() *llm.ConstrainedSampling
+	}); ok {
+		return inner.ToolConstrainedSampling()
+	}
+	return nil
+}
+
+func (t *interceptedTool) execute(ctx context.Context, callID string, args json.RawMessage, emit func(pi.ToolResult)) (pi.ToolResult, error) {
 	op := OpInfo{Kind: OpTool, Correlation: t.run.correlation(), ToolName: t.inner.Name(), CallID: callID}
+	started := t.run.now()
 	var result pi.ToolResult
 	err := t.run.rt.intercept(ctx, op, func(c context.Context) error {
 		var xerr error
-		result, xerr = t.inner.Execute(c, callID, args)
+		if streamer, ok := t.inner.(interface {
+			ExecuteStream(context.Context, string, json.RawMessage, func(pi.ToolResult)) (pi.ToolResult, error)
+		}); emit != nil && ok {
+			result, xerr = streamer.ExecuteStream(c, callID, args, emit)
+		} else {
+			result, xerr = t.inner.Execute(c, callID, args)
+		}
 		return xerr
 	})
+	duration := t.run.now().Sub(started).Milliseconds()
+	t.run.mu.Lock()
+	if err == nil && result.Terminate {
+		t.run.terminated = true
+	}
+	if t.run.toolDurations == nil {
+		t.run.toolDurations = make(map[string]int64)
+	}
+	t.run.toolDurations[callID] = duration
+	t.run.mu.Unlock()
 	return result, err
 }

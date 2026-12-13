@@ -91,6 +91,8 @@ type Dispatch struct {
 	Session    string // empty means "default"
 	DispatchID string
 	Message    DispatchMessage
+	// ExecutionBudget is the resolved effective budget for this submission.
+	ExecutionBudget ExecutionBudget `json:"executionBudget"`
 	// Parent, when set, marks the dispatch as a spawned child run
 	// (HARNESS-15); admission links the conversation and submission back to
 	// the parent run. The link is partially honored when the target session

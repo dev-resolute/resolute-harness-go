@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,8 @@ var (
 	// ErrSessionBusy reports a Compact aimed at a session whose run is in
 	// flight; compaction is an idle-session operation.
 	ErrSessionBusy = errors.New("session has a run in flight")
+
+	errSettledRecordNotFound = errors.New("settled record not found")
 )
 
 // Runtime is the composed harness: agent definitions, store, coordinator,
@@ -51,12 +54,14 @@ type Runtime struct {
 	liveMu   sync.Mutex
 	liveRuns map[string]*pi.Agent // session key → in-flight agent
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	cancel    context.CancelFunc
-	appendSub chan struct{} // closed and replaced on every record append
-	settleSub chan struct{} // closed and replaced on every settlement
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	cancel      context.CancelFunc
+	coordinator *coordinator
+	cancelMu    sync.Mutex    // serializes local out-of-band cancellation and record append
+	appendSub   chan struct{} // closed and replaced on every record append
+	settleSub   chan struct{} // closed and replaced on every settlement
 
 	running sync.WaitGroup
 }
@@ -91,7 +96,7 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 	if deltaFlushInterval <= 0 {
 		deltaFlushInterval = defaultDeltaFlushInterval
 	}
-	return &Runtime{
+	rt := &Runtime{
 		agents:             cfg.Agents,
 		store:              cfg.Store,
 		env:                env,
@@ -108,7 +113,9 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 		liveRuns:           make(map[string]*pi.Agent),
 		appendSub:          make(chan struct{}),
 		settleSub:          make(chan struct{}),
-	}, nil
+	}
+	rt.coordinator = newCoordinator(rt)
+	return rt, nil
 }
 
 // Start launches the coordinator. The supplied ctx bounds the coordinator's
@@ -126,7 +133,7 @@ func (rt *Runtime) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	rt.cancel = cancel
 
-	coord := newCoordinator(rt)
+	coord := rt.coordinator
 	rt.running.Add(1)
 	go func() {
 		defer rt.running.Done()
@@ -188,6 +195,9 @@ func (rt *Runtime) Dispatch(ctx context.Context, d Dispatch) (DispatchResult, er
 	if err := d.Message.Validate(); err != nil {
 		return DispatchResult{}, err
 	}
+	if err := d.ExecutionBudget.Validate(); err != nil {
+		return DispatchResult{}, err
+	}
 
 	key := SessionKey{Agent: d.Agent, Instance: d.Instance, Session: d.Session}
 	if key.Session == "" {
@@ -235,12 +245,13 @@ func (rt *Runtime) Dispatch(ctx context.Context, d Dispatch) (DispatchResult, er
 	}
 
 	submission := Submission{
-		ID:             submissionID,
-		SessionKey:     key,
-		ConversationID: conv.ID,
-		Status:         StatusQueued,
-		Input:          d.Message,
-		CreatedAt:      time.Now(),
+		ID:              submissionID,
+		SessionKey:      key,
+		ConversationID:  conv.ID,
+		Status:          StatusQueued,
+		Input:           d.Message,
+		ExecutionBudget: d.ExecutionBudget,
+		CreatedAt:       time.Now(),
 	}
 	if d.Parent != nil {
 		submission.ParentSubmissionID = d.Parent.SubmissionID
@@ -265,6 +276,69 @@ func (rt *Runtime) Dispatch(ctx context.Context, d Dispatch) (DispatchResult, er
 	return DispatchResult{SubmissionID: sub.ID, ConversationID: sub.ConversationID}, nil
 }
 
+// CancelInput identifies a submission to cancel cooperatively.
+type CancelInput struct {
+	SubmissionID string `json:"submissionId"`
+}
+
+// CancelResult reports the durable submission state after the cancel request.
+// A running submission settles asynchronously after its active attempt exits.
+type CancelResult struct {
+	SubmissionID string           `json:"submissionId"`
+	Status       SubmissionStatus `json:"status"`
+}
+
+// Cancel requests operator cancellation of a queued, waiting, or running
+// submission. Repeating Cancel is safe and never changes an existing terminal
+// outcome. Queued and waiting submissions receive their terminal record before
+// Cancel returns; running submissions are interrupted through their run context.
+func (rt *Runtime) Cancel(ctx context.Context, in CancelInput) (CancelResult, error) {
+	if in.SubmissionID == "" {
+		return CancelResult{}, fmt.Errorf("cancel: submission id is required")
+	}
+	rt.cancelMu.Lock()
+	defer rt.cancelMu.Unlock()
+
+	sub, err := rt.store.GetSubmission(ctx, in.SubmissionID)
+	if err != nil {
+		return CancelResult{}, fmt.Errorf("cancel submission: %w", err)
+	}
+	if sub.Status == StatusSettled {
+		if sub.LastError == operatorCancelMessage {
+			// Repair a prior crash between the store transition and canonical
+			// append. The append-once guard preserves the original outcome.
+			if err := rt.coordinator.settleCancelledSubmission(ctx, sub, operatorCancelPayload()); err != nil {
+				return CancelResult{}, err
+			}
+		}
+		return CancelResult{SubmissionID: sub.ID, Status: sub.Status}, nil
+	}
+
+	wasRunning, err := rt.store.CancelSubmission(ctx, sub.ID, operatorCancelMessage)
+	if errors.Is(err, ErrClaimLost) {
+		// A concurrent settlement won. Cancellation is idempotent only once
+		// that outcome is fully terminal; terminalizing still owns settlement.
+		current, getErr := rt.store.GetSubmission(ctx, sub.ID)
+		if getErr != nil {
+			return CancelResult{}, fmt.Errorf("reload cancelled submission: %w", getErr)
+		}
+		if current.Status == StatusSettled || current.Status == StatusTerminalizing {
+			return CancelResult{SubmissionID: current.ID, Status: current.Status}, nil
+		}
+	}
+	if err != nil {
+		return CancelResult{}, fmt.Errorf("cancel submission: %w", err)
+	}
+	if wasRunning {
+		rt.coordinator.cancelLiveRun(sub.ID, errOperatorCancelled)
+		return CancelResult{SubmissionID: sub.ID, Status: StatusRunning}, nil
+	}
+	if err := rt.coordinator.settleCancelledSubmission(ctx, sub, operatorCancelPayload()); err != nil {
+		return CancelResult{}, err
+	}
+	return CancelResult{SubmissionID: sub.ID, Status: StatusSettled}, nil
+}
+
 // Wait blocks until the submission settles and returns the terminal payload.
 // It waits on the durable submission_settled record, not an in-process
 // future, so it survives a Runtime restart over the same store.
@@ -275,7 +349,16 @@ func (rt *Runtime) Wait(ctx context.Context, submissionID string) (SettledPayloa
 			return SettledPayload{}, err
 		}
 		if sub.Status == StatusSettled {
-			return rt.settledPayload(ctx, sub)
+			payload, err := rt.settledPayload(ctx, sub)
+			if err == nil {
+				return payload, nil
+			}
+			if !errors.Is(err, errSettledRecordNotFound) || !hasDurableCancellationReason(sub) {
+				return SettledPayload{}, err
+			}
+			// Recognized out-of-band cancellation settles the row before
+			// appending its canonical record. Only that transient window waits;
+			// other settled rows missing a record are genuine corruption.
 		}
 
 		rt.mu.Lock()
@@ -290,6 +373,14 @@ func (rt *Runtime) Wait(ctx context.Context, submissionID string) (SettledPayloa
 			// over the same store.
 		}
 	}
+}
+
+func hasDurableCancellationReason(sub Submission) bool {
+	if sub.CancelRequested || sub.LastError == operatorCancelMessage ||
+		sub.LastError == "parent settled" || sub.LastError == "parent wait expired" {
+		return true
+	}
+	return strings.HasPrefix(sub.LastError, "parent ") && strings.HasSuffix(sub.LastError, " settled")
 }
 
 // settledPayload reads the submission_settled record for sub.
@@ -308,12 +399,26 @@ func (rt *Runtime) settledPayload(ctx context.Context, sub Submission) (SettledP
 			return p, nil
 		}
 	}
-	return SettledPayload{}, fmt.Errorf("submission %s settled without a submission_settled record", sub.ID)
+	return SettledPayload{}, fmt.Errorf("%w: submission %s", errSettledRecordNotFound, sub.ID)
 }
 
-// Records reads the conversation log from afterID (exclusive; "" reads from
-// the start) — the same replay the SSE transport serves.
+// Records reads the conversation log after the append position of afterID
+// (exclusive; "" reads from the start). Task spawn IDs are minted at admission
+// and can sort before records appended earlier, so lexical ID filtering would
+// skip them during SSE replay. Unknown offsets retain the store's ID semantics.
 func (rt *Runtime) Records(ctx context.Context, conversationID string, afterID string) ([]Record, error) {
+	if afterID == "" {
+		return rt.store.ReadRecords(ctx, conversationID, "")
+	}
+	recs, err := rt.store.ReadRecords(ctx, conversationID, "")
+	if err != nil {
+		return nil, err
+	}
+	for i, rec := range recs {
+		if rec.ID == afterID {
+			return recs[i+1:], nil
+		}
+	}
 	return rt.store.ReadRecords(ctx, conversationID, afterID)
 }
 

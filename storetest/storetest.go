@@ -27,6 +27,7 @@ func Run(t *testing.T, factory Factory) {
 	}{
 		{"AdmissionIdempotentReplay", testAdmissionIdempotentReplay},
 		{"AdmissionPayloadConflict", testAdmissionPayloadConflict},
+		{"ExecutionBudgetRoundTrip", testExecutionBudgetRoundTrip},
 		{"GetSubmissionNotFound", testGetSubmissionNotFound},
 		{"RunnableHeadPerSession", testRunnableHeadPerSession},
 		{"RunnableExcludesBusySessions", testRunnableExcludesBusySessions},
@@ -136,6 +137,57 @@ func testAdmissionPayloadConflict(t *testing.T, s harness.Store) {
 	_, err := s.AdmitSubmission(ctx, mutated)
 	if !errors.Is(err, harness.ErrDispatchConflict) {
 		t.Fatalf("mutated re-admission error = %v, want ErrDispatchConflict", err)
+	}
+}
+
+func testExecutionBudgetRoundTrip(t *testing.T, s harness.Store) {
+	ctx := ctxT(t)
+	sub := newSubmission("budget")
+	three, four, five, six := 3, 4, 5, 6
+	sub.ExecutionBudget = harness.ExecutionBudget{
+		MaxTurns: &three, MaxToolCalls: &four, MaxDurationSeconds: &five, MaxTokens: &six,
+	}
+	admitted, err := s.AdmitSubmission(ctx, sub)
+	if err != nil {
+		t.Fatalf("AdmitSubmission: %v", err)
+	}
+
+	// Mutating the caller's budget after admission must not mutate the frozen
+	// effective value or turn a changed replay into an accepted alias comparison.
+	*sub.ExecutionBudget.MaxTurns = 30
+	got, err := s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission after caller mutation: %v", err)
+	}
+	if got.ExecutionBudget.MaxTurns == nil || *got.ExecutionBudget.MaxTurns != 3 {
+		t.Fatalf("stored MaxTurns = %v, want frozen value 3", got.ExecutionBudget.MaxTurns)
+	}
+	if _, err := s.AdmitSubmission(ctx, sub); !errors.Is(err, harness.ErrDispatchConflict) {
+		t.Fatalf("post-admission mutated replay error = %v, want ErrDispatchConflict", err)
+	}
+	*sub.ExecutionBudget.MaxTurns = 3
+
+	// Admission results, reads, and claims must not expose aliases either.
+	*admitted.ExecutionBudget.MaxToolCalls = 40
+	*got.ExecutionBudget.MaxDurationSeconds = 50
+	got, err = s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission after returned-value mutations: %v", err)
+	}
+	if *got.ExecutionBudget.MaxToolCalls != 4 || *got.ExecutionBudget.MaxDurationSeconds != 5 {
+		t.Fatalf("stored budget changed through returned aliases: %+v", got.ExecutionBudget)
+	}
+	if _, err := s.AdmitSubmission(ctx, sub); err != nil {
+		t.Fatalf("original replay after restoring caller value: %v", err)
+	}
+	claimed := claim(t, s, sub)
+	*claimed.ExecutionBudget.MaxTokens = 60
+	got, err = s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission after claim mutation: %v", err)
+	}
+	if *got.ExecutionBudget.MaxTokens != 6 {
+		t.Fatalf("stored MaxTokens = %d, want frozen value 6", *got.ExecutionBudget.MaxTokens)
 	}
 }
 
@@ -711,10 +763,13 @@ func testCancelSubmissionTransitions(t *testing.T, s harness.Store) {
 	if !got.CancelRequested {
 		t.Fatalf("CancelRequested = false, want true")
 	}
+	if got.LastError != "orphan cascade" {
+		t.Fatalf("running cancel LastError = %q, want durable cancel reason", got.LastError)
+	}
 
 	// Re-cancelling a running submission is idempotent: still flagged, still
-	// running, no error.
-	wasRunning, err = s.CancelSubmission(ctx, running.ID, "orphan cascade")
+	// running, no error, and the first cancel provenance is retained.
+	wasRunning, err = s.CancelSubmission(ctx, running.ID, "operator kill")
 	if err != nil {
 		t.Fatalf("CancelSubmission(running, again): %v", err)
 	}
@@ -727,6 +782,9 @@ func testCancelSubmissionTransitions(t *testing.T, s harness.Store) {
 	}
 	if got.Status != harness.StatusRunning || !got.CancelRequested {
 		t.Fatalf("re-cancelled running = (status %q, CancelRequested %v), want (running, true)", got.Status, got.CancelRequested)
+	}
+	if got.LastError != "orphan cascade" {
+		t.Fatalf("re-cancelled running LastError = %q, want first reason retained", got.LastError)
 	}
 
 	// Terminalizing: the settlement CAS already won, the cancel loses.
