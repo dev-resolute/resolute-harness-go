@@ -337,6 +337,56 @@ func TestRuntimeCancelCompletionRaceUsesDurableCancellation(t *testing.T) {
 	})
 }
 
+func TestRuntimeCancelPreservesEarlierRunErrBudget(t *testing.T) {
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, inner harness.Store) {
+		store := &completionRaceStore{
+			Store: inner, target: "budget-cancel-race", afterAttempt: make(chan struct{}), release: make(chan struct{}),
+		}
+		provider := &scriptProvider{name: "mock", script: [][]llm.LLMEvent{{
+			llm.ToolCallEndEvent{CallID: "budget-tool", ToolName: "get_weather", Args: json.RawMessage(`{"city":"Berlin"}`)},
+			llm.MessageEndEvent{StopReason: llm.StopReasonToolUse},
+		}}}
+		rt := startRuntime(t, engineConfig(provider, store, func(cfg *harness.AgentRuntimeConfig) {
+			cfg.Tools = []pi.RegisteredTool{weatherTool()}
+		}))
+		res, err := rt.Dispatch(context.Background(), harness.Dispatch{
+			Agent: "support", Instance: "acme", DispatchID: "budget-cancel-race",
+			Message:         harness.UserMessage("race a returned budget error"),
+			ExecutionBudget: harness.ExecutionBudget{MaxTurns: budgetInt(1)},
+		})
+		if err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		select {
+		case <-store.afterAttempt:
+		case <-time.After(2 * time.Second):
+			t.Fatal("budget attempt did not reach the post-attempt durable re-read")
+		}
+		if _, err := rt.Cancel(context.Background(), harness.CancelInput{SubmissionID: res.SubmissionID}); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		close(store.release)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		settled, err := rt.Wait(ctx, res.SubmissionID)
+		if err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if settled.Status != harness.SettledFailed || settled.ErrorCode != harness.SettledErrBudgetTurns {
+			t.Fatalf("settled = %+v, want earlier budget_exceeded_turns outcome", settled)
+		}
+		if settled.Metadata == nil || settled.Metadata.Field != "maxTurns" || settled.Metadata.Limit != 1 ||
+			settled.Metadata.Observed == nil || *settled.Metadata.Observed != 2 {
+			t.Errorf("budget metadata = %+v, want maxTurns limit 1 observed 2", settled.Metadata)
+		}
+		if n := len(settledRecords(t, rt, res.ConversationID, res.SubmissionID)); n != 1 {
+			t.Errorf("settled records = %d, want exactly 1", n)
+		}
+	})
+}
+
 func TestRuntimeCancelPreservesFirstCancellationReason(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, store harness.Store) {

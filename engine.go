@@ -734,7 +734,7 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 	// cancelRun(nil) cannot be replaced by a later cancellation cause. Re-read
 	// the durable flag after completion so a cancellation that won the store
 	// race still owns the outcome. Lease loss and an earlier execution-budget
-	// cause retain their existing precedence below.
+	// cause or returned outcome retain their existing precedence below.
 	afterAttempt, afterAttemptErr := c.rt.store.GetSubmission(context.WithoutCancel(runCtx), sub.ID)
 	if afterAttemptErr != nil {
 		logger.Warn("post-attempt cancel re-check", "error", afterAttemptErr)
@@ -748,7 +748,8 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		// Another attempt owns the submission now; ours must not settle or
 		// release.
 		logger.Warn("lease lost mid-run; abandoning attempt")
-	case afterAttempt.CancelRequested && !errors.As(context.Cause(runCtx), &budgetErr):
+	case afterAttempt.CancelRequested &&
+		!errors.As(context.Cause(runCtx), &budgetErr) && !errors.As(runErr, &budgetErr):
 		c.settleAndNotify(ctx, sub, cancelRequestedPayload(afterAttempt.LastError), logger)
 	case errors.Is(context.Cause(runCtx), errOperatorCancelled):
 		c.settleAndNotify(ctx, sub, operatorCancelPayload(), logger)
