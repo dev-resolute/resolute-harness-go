@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -352,12 +353,12 @@ func (rt *Runtime) Wait(ctx context.Context, submissionID string) (SettledPayloa
 			if err == nil {
 				return payload, nil
 			}
-			if !errors.Is(err, errSettledRecordNotFound) {
+			if !errors.Is(err, errSettledRecordNotFound) || !hasDurableCancellationReason(sub) {
 				return SettledPayload{}, err
 			}
-			// Out-of-band cancellation settles the row before appending its
-			// canonical record. Wait for the append instead of exposing the
-			// intermediate state as a settlement error.
+			// Recognized out-of-band cancellation settles the row before
+			// appending its canonical record. Only that transient window waits;
+			// other settled rows missing a record are genuine corruption.
 		}
 
 		rt.mu.Lock()
@@ -372,6 +373,14 @@ func (rt *Runtime) Wait(ctx context.Context, submissionID string) (SettledPayloa
 			// over the same store.
 		}
 	}
+}
+
+func hasDurableCancellationReason(sub Submission) bool {
+	if sub.CancelRequested || sub.LastError == operatorCancelMessage ||
+		sub.LastError == "parent settled" || sub.LastError == "parent wait expired" {
+		return true
+	}
+	return strings.HasPrefix(sub.LastError, "parent ") && strings.HasSuffix(sub.LastError, " settled")
 }
 
 // settledPayload reads the submission_settled record for sub.

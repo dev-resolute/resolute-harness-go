@@ -183,6 +183,25 @@ func (c *coordinator) reconcile(ctx context.Context) {
 			c.rt.logger.Error("reconcile terminalizing submission", "submission", sub.ID, "error", err)
 		}
 	}
+
+	// Out-of-band operator cancellation settles queued/waiting rows before
+	// their canonical append. Repair a crash or store failure in that window
+	// during startup, without requiring another Cancel call.
+	settled, err := c.rt.store.ListByStatus(ctx, StatusSettled)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.rt.logger.Error("reconcile: list settled", "error", err)
+		}
+		return
+	}
+	for _, sub := range settled {
+		if sub.LastError != operatorCancelMessage {
+			continue
+		}
+		if err := c.settleCancelledSubmission(ctx, sub, operatorCancelPayload()); err != nil {
+			c.rt.logger.Error("reconcile cancelled settled submission", "submission", sub.ID, "error", err)
+		}
+	}
 }
 
 // finalizeInterrupted completes settlement for a submission that crashed
@@ -712,6 +731,15 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 	cancelRun(nil)
 	<-heartbeatDone
 
+	// cancelRun(nil) cannot be replaced by a later cancellation cause. Re-read
+	// the durable flag after completion so a cancellation that won the store
+	// race still owns the outcome. Lease loss and an earlier execution-budget
+	// cause retain their existing precedence below.
+	afterAttempt, afterAttemptErr := c.rt.store.GetSubmission(context.WithoutCancel(runCtx), sub.ID)
+	if afterAttemptErr != nil {
+		logger.Warn("post-attempt cancel re-check", "error", afterAttemptErr)
+	}
+
 	var invalid *resultInvalidError
 	var transient *transientRunError
 	var budgetErr *budgetError
@@ -720,6 +748,8 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		// Another attempt owns the submission now; ours must not settle or
 		// release.
 		logger.Warn("lease lost mid-run; abandoning attempt")
+	case afterAttempt.CancelRequested && !errors.As(context.Cause(runCtx), &budgetErr):
+		c.settleAndNotify(ctx, sub, cancelRequestedPayload(afterAttempt.LastError), logger)
 	case errors.Is(context.Cause(runCtx), errOperatorCancelled):
 		c.settleAndNotify(ctx, sub, operatorCancelPayload(), logger)
 	case errors.Is(context.Cause(runCtx), errParentCancelled):
@@ -936,6 +966,9 @@ func (c *coordinator) settleCancelledChild(ctx context.Context, ch Submission) {
 // to settled by CancelSubmission, then publishes settlement and applies the
 // same orphan policy as attempt-owned settlement.
 func (c *coordinator) settleCancelledSubmission(ctx context.Context, sub Submission, payload SettledPayload) error {
+	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
+		return err
+	}
 	effective, err := c.appendSettledRecordOnce(ctx, sub, payload)
 	if err != nil {
 		return err
