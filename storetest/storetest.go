@@ -147,24 +147,47 @@ func testExecutionBudgetRoundTrip(t *testing.T, s harness.Store) {
 	sub.ExecutionBudget = harness.ExecutionBudget{
 		MaxTurns: &three, MaxToolCalls: &four, MaxDurationSeconds: &five, MaxTokens: &six,
 	}
-	if _, err := s.AdmitSubmission(ctx, sub); err != nil {
+	admitted, err := s.AdmitSubmission(ctx, sub)
+	if err != nil {
 		t.Fatalf("AdmitSubmission: %v", err)
 	}
+
+	// Mutating the caller's budget after admission must not mutate the frozen
+	// effective value or turn a changed replay into an accepted alias comparison.
+	*sub.ExecutionBudget.MaxTurns = 30
 	got, err := s.GetSubmission(ctx, sub.ID)
 	if err != nil {
-		t.Fatalf("GetSubmission: %v", err)
+		t.Fatalf("GetSubmission after caller mutation: %v", err)
 	}
-	if got.ExecutionBudget.MaxTurns == nil || *got.ExecutionBudget.MaxTurns != 3 ||
-		got.ExecutionBudget.MaxToolCalls == nil || *got.ExecutionBudget.MaxToolCalls != 4 ||
-		got.ExecutionBudget.MaxDurationSeconds == nil || *got.ExecutionBudget.MaxDurationSeconds != 5 ||
-		got.ExecutionBudget.MaxTokens == nil || *got.ExecutionBudget.MaxTokens != 6 {
-		t.Fatalf("execution budget = %+v, want all dimensions preserved", got.ExecutionBudget)
+	if got.ExecutionBudget.MaxTurns == nil || *got.ExecutionBudget.MaxTurns != 3 {
+		t.Fatalf("stored MaxTurns = %v, want frozen value 3", got.ExecutionBudget.MaxTurns)
 	}
-	mutated := sub
-	two := 2
-	mutated.ExecutionBudget.MaxTurns = &two
-	if _, err := s.AdmitSubmission(ctx, mutated); !errors.Is(err, harness.ErrDispatchConflict) {
-		t.Fatalf("budget-mutated replay error = %v, want ErrDispatchConflict", err)
+	if _, err := s.AdmitSubmission(ctx, sub); !errors.Is(err, harness.ErrDispatchConflict) {
+		t.Fatalf("post-admission mutated replay error = %v, want ErrDispatchConflict", err)
+	}
+	*sub.ExecutionBudget.MaxTurns = 3
+
+	// Admission results, reads, and claims must not expose aliases either.
+	*admitted.ExecutionBudget.MaxToolCalls = 40
+	*got.ExecutionBudget.MaxDurationSeconds = 50
+	got, err = s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission after returned-value mutations: %v", err)
+	}
+	if *got.ExecutionBudget.MaxToolCalls != 4 || *got.ExecutionBudget.MaxDurationSeconds != 5 {
+		t.Fatalf("stored budget changed through returned aliases: %+v", got.ExecutionBudget)
+	}
+	if _, err := s.AdmitSubmission(ctx, sub); err != nil {
+		t.Fatalf("original replay after restoring caller value: %v", err)
+	}
+	claimed := claim(t, s, sub)
+	*claimed.ExecutionBudget.MaxTokens = 60
+	got, err = s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission after claim mutation: %v", err)
+	}
+	if *got.ExecutionBudget.MaxTokens != 6 {
+		t.Fatalf("stored MaxTokens = %d, want frozen value 6", *got.ExecutionBudget.MaxTokens)
 	}
 }
 

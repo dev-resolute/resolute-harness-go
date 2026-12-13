@@ -750,7 +750,7 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 			Error:     fmt.Sprintf("durability timeout exceeded mid-run (budget %s)", timeout),
 			ErrorCode: SettledErrTimeout,
 		}, logger)
-	case errors.As(runErr, &budgetErr):
+	case errors.As(runErr, &budgetErr) || errors.As(context.Cause(runCtx), &budgetErr):
 		c.settleAndNotify(ctx, sub, budgetErr.payload(), logger)
 	case errors.As(runErr, &transient):
 		// Budgeted backoff retry: sleep, release, and let the claim path

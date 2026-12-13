@@ -1067,7 +1067,9 @@ func (p *budgetBlockingProvider) Stream(ctx context.Context, req llm.LLMRequest)
 	return llm.Run(ctx, req, func(ctx context.Context, _ llm.LLMRequest, _ func(llm.LLMEvent) error, _ map[string]string, _ func(int, map[string]string)) ([]llm.Message, error) {
 		p.calls.Add(1)
 		<-ctx.Done()
-		return nil, context.Cause(ctx)
+		// Providers do not have to preserve cancellation causes. Duration
+		// settlement must retain its budget code even for a plain ctx.Err.
+		return nil, ctx.Err()
 	})
 }
 
