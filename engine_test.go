@@ -663,6 +663,31 @@ func TestRestartOverSameSQLiteStoreResumes(t *testing.T) {
 	}
 }
 
+func TestRecordsReplayUsesAppendPositionForPreMintedIDs(t *testing.T) {
+	store := memory.New()
+	conv, _ := seededSubmission(t, store, "replay")
+	first := harness.Record{RecordEnvelope: harness.RecordEnvelope{
+		ID: "02MINTEDLATER0000000000000", Kind: harness.KindTurnEnded, ConversationID: conv.ID,
+	}}
+	second := harness.Record{RecordEnvelope: harness.RecordEnvelope{
+		ID: "01MINTEDEARLIER00000000000", Kind: harness.KindTaskSpawned, ConversationID: conv.ID,
+	}}
+	if err := store.AppendRecords(context.Background(), conv.ID, []harness.Record{first, second}); err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+	rt, err := harness.NewRuntime(engineConfig(mock.New("mock"), store, nil))
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	recs, err := rt.Records(context.Background(), conv.ID, first.ID)
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	if len(recs) != 1 || recs[0].ID != second.ID {
+		t.Fatalf("Records after %s = %+v, want appended pre-minted record %s", first.ID, recs, second.ID)
+	}
+}
+
 // telemetryProvider scripts lossless provider events by call number.
 type telemetryProvider struct {
 	calls   atomic.Int32

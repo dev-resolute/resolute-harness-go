@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -472,6 +473,193 @@ func seedParkedParent(t *testing.T, store harness.Store, waitUntil time.Time) (h
 		t.Fatalf("AppendRecords(parent): %v", err)
 	}
 	return pConv, parent, childConv, child
+}
+
+type lifecycleHookStore struct {
+	harness.Store
+	failKind harness.RecordKind
+	failed   atomic.Bool
+	onStart  func()
+	started  atomic.Bool
+}
+
+func (s *lifecycleHookStore) AppendRecords(ctx context.Context, conversationID string, recs []harness.Record) error {
+	for _, rec := range recs {
+		if rec.Kind == s.failKind && s.failed.CompareAndSwap(false, true) {
+			return errors.New("injected lifecycle append failure")
+		}
+	}
+	if err := s.Store.AppendRecords(ctx, conversationID, recs); err != nil {
+		return err
+	}
+	for _, rec := range recs {
+		if rec.Kind == harness.KindTurnStarted && s.onStart != nil && s.started.CompareAndSwap(false, true) {
+			s.onStart()
+		}
+	}
+	return nil
+}
+
+func turnLifecycleCounts(recs []harness.Record, turnID string) (starts, ends int) {
+	for _, rec := range recs {
+		if rec.TurnID != turnID {
+			continue
+		}
+		switch rec.Kind {
+		case harness.KindTurnStarted:
+			starts++
+		case harness.KindTurnEnded:
+			ends++
+		}
+	}
+	return starts, ends
+}
+
+func TestTurnLifecycleAppendFailureDoesNotLosePair(t *testing.T) {
+	for _, kind := range []harness.RecordKind{harness.KindTurnStarted, harness.KindTurnEnded} {
+		t.Run(string(kind), func(t *testing.T) {
+			store := &lifecycleHookStore{Store: memory.New(), failKind: kind}
+			provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+				if err := emitTelemetryText(emit, "answer", telemetryUsage(call)); err != nil {
+					return nil, err
+				}
+				return telemetryTextMessage("answer"), nil
+			}}
+			rt := startRuntime(t, engineConfig(provider, store, nil))
+			res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.UserMessage("go"))
+			if settled.Status != harness.SettledSucceeded {
+				t.Fatalf("settled = %+v, want success after lifecycle append retry", settled)
+			}
+			turnIDs := make(map[string]bool)
+			for _, rec := range recs {
+				if rec.Kind == harness.KindTurnStarted && rec.SubmissionID == res.SubmissionID {
+					turnIDs[rec.TurnID] = true
+				}
+			}
+			if len(turnIDs) != 2 {
+				t.Fatalf("turns = %d, want failed and recovery attempts", len(turnIDs))
+			}
+			for turnID := range turnIDs {
+				starts, ends := turnLifecycleCounts(recs, turnID)
+				if starts != 1 || ends != 1 {
+					t.Errorf("turn %s has %d starts / %d ends, want exactly one correlated pair", turnID, starts, ends)
+				}
+			}
+		})
+	}
+}
+
+func TestCancellationAfterDurableTurnStartStillPersistsEnd(t *testing.T) {
+	store := &lifecycleHookStore{Store: memory.New()}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	store.onStart = cancelRun
+	provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+		if err := emitTelemetryText(emit, "recovered", telemetryUsage(call)); err != nil {
+			return nil, err
+		}
+		return telemetryTextMessage("recovered"), nil
+	}}
+	rt, err := harness.NewRuntime(engineConfig(provider, store, nil))
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	if err := rt.Start(runCtx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { cancelRun(); _ = rt.Close() })
+	res, err := rt.Dispatch(context.Background(), harness.Dispatch{
+		Agent: "support", Instance: "acme", Message: harness.UserMessage("cancel at turn start"),
+	})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	waitFor(t, func() bool {
+		recs, err := store.ReadRecords(context.Background(), res.ConversationID, "")
+		return err == nil && countKind(recs, harness.KindTurnEnded) > 0
+	}, "cancelled attempt never finalized its open turn")
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rt2 := startRuntime(t, engineConfig(provider, store, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	settled, err := rt2.Wait(ctx, res.SubmissionID)
+	if err != nil || settled.Status != harness.SettledSucceeded {
+		t.Fatalf("recovered submission = %+v (%v), want success", settled, err)
+	}
+	recs, err := store.ReadRecords(ctx, res.ConversationID, "")
+	if err != nil {
+		t.Fatalf("ReadRecords: %v", err)
+	}
+	turnIDs := make(map[string]bool)
+	for _, rec := range recs {
+		if rec.Kind == harness.KindTurnStarted && rec.SubmissionID == res.SubmissionID {
+			turnIDs[rec.TurnID] = true
+		}
+	}
+	if len(turnIDs) != 2 {
+		t.Fatalf("turns = %d, want cancelled and recovery attempts", len(turnIDs))
+	}
+	for turnID := range turnIDs {
+		starts, ends := turnLifecycleCounts(recs, turnID)
+		if starts != 1 || ends != 1 {
+			t.Errorf("turn %s has %d starts / %d ends, want exactly one pair", turnID, starts, ends)
+		}
+	}
+}
+
+func TestCrashRecoveryClosesOpenTurnExactlyOnce(t *testing.T) {
+	store := memory.New()
+	provider := mock.New("mock")
+	provider.OnAny().RespondText("recovered answer").Add()
+	conv, sub := seededSubmission(t, store, "recover open turns")
+	claimed := claimSeeded(t, store, sub)
+	ctx := context.Background()
+	input := seedRecord("01A0SEEDREC0000000000TURN0", harness.KindUserMessage, conv.ID, "default", sub.ID, claimed.AttemptID,
+		&harness.UserMessagePayload{Body: "recover open turns"})
+	closedStart := seedRecord("01A0SEEDREC0000000000TURN1", harness.KindTurnStarted, conv.ID, "default", sub.ID, claimed.AttemptID,
+		&harness.TurnStartedPayload{Turn: 6})
+	closedStart.TurnID = "turn-closed"
+	closedEnd := seedRecord("01A0SEEDREC0000000000TURN2", harness.KindTurnEnded, conv.ID, "default", sub.ID, claimed.AttemptID,
+		&harness.TurnEndedPayload{Turn: 6, Provider: "mock", Model: "test-model"})
+	closedEnd.TurnID = closedStart.TurnID
+	openStart := seedRecord("01A0SEEDREC0000000000TURN3", harness.KindTurnStarted, conv.ID, "default", sub.ID, claimed.AttemptID,
+		&harness.TurnStartedPayload{Turn: 7})
+	openStart.TurnID = "turn-open"
+	if err := store.AppendRecords(ctx, conv.ID, []harness.Record{input, closedStart, closedEnd, openStart}); err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+
+	rt := startRuntime(t, engineConfig(provider, store, nil))
+	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	settled, err := rt.Wait(wctx, sub.ID)
+	if err != nil || settled.Status != harness.SettledSucceeded {
+		t.Fatalf("recovered submission = %+v (%v), want success", settled, err)
+	}
+	recs, err := store.ReadRecords(ctx, conv.ID, "")
+	if err != nil {
+		t.Fatalf("ReadRecords: %v", err)
+	}
+	for _, turnID := range []string{closedStart.TurnID, openStart.TurnID} {
+		starts, ends := turnLifecycleCounts(recs, turnID)
+		if starts != 1 || ends != 1 {
+			t.Errorf("turn %s has %d starts / %d ends after reclaim, want exactly one pair", turnID, starts, ends)
+		}
+	}
+	for _, rec := range recs {
+		if rec.Kind != harness.KindTurnEnded || rec.TurnID != openStart.TurnID {
+			continue
+		}
+		var payload harness.TurnEndedPayload
+		if err := rec.DecodePayload(&payload); err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if payload.Turn != 7 || payload.Usage != nil || rec.AttemptID != claimed.AttemptID {
+			t.Errorf("reconciled end = %+v / envelope %+v, want turn 7, original attempt, nil usage", payload, rec.RecordEnvelope)
+		}
+	}
 }
 
 // waitScanOutcomes flattens a conversation's tool_outcome payloads by call

@@ -142,6 +142,9 @@ func (c *coordinator) reconcile(ctx context.Context) {
 // is honored; otherwise the outcome is unknowable and the submission settles
 // failed with the indeterminate code.
 func (c *coordinator) finalizeInterrupted(ctx context.Context, sub Submission) error {
+	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
+		return err
+	}
 	effective, err := c.appendSettledRecordOnce(ctx, sub, SettledPayload{
 		Status:    SettledFailed,
 		Error:     "process crashed during settlement; run outcome unknown",
@@ -521,6 +524,13 @@ func (c *coordinator) release(sessionKey string) {
 // budgets, heartbeat, agent run, settlement or release.
 func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 	logger := c.rt.logger.With("submission", sub.ID, "session", sub.SessionKey.String(), "attempt", sub.AttemptID)
+
+	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
+		c.settleAndNotify(ctx, sub, SettledPayload{
+			Status: SettledFailed, Error: err.Error(), ErrorCode: SettledErrRunFailed,
+		}, logger)
+		return
+	}
 
 	// A row claimed with CancelRequested was flagged by the orphan cascade
 	// (or wait expiry) but its run cancel never landed — a shutdown
@@ -960,6 +970,12 @@ func (c *coordinator) appendSettledRecordOnce(ctx context.Context, sub Submissio
 	return effective, nil
 }
 
+type openTurnState struct {
+	start        Record
+	startDurable bool
+	end          *Record
+}
+
 // submissionRun is the session engine for one attempt: it owns the pi.Agent,
 // authors canonical records from the event stream, and tracks turn
 // correlation.
@@ -975,6 +991,7 @@ type submissionRun struct {
 	halted        bool
 	now           func() time.Time
 	toolDurations map[string]int64
+	openTurn      *openTurnState
 
 	// lastAssistantText is the most recent completed assistant text message
 	// — the candidate for structured-result validation.
@@ -1019,6 +1036,88 @@ func (r *submissionRun) setTurnID(id string) {
 	r.mu.Lock()
 	r.turnID = id
 	r.mu.Unlock()
+}
+
+func (r *submissionRun) appendTurnStart(ctx context.Context, turn int) error {
+	r.setTurnID(newULID())
+	rec := r.record(KindTurnStarted, &TurnStartedPayload{Turn: turn})
+	r.mu.Lock()
+	r.openTurn = &openTurnState{start: rec}
+	r.mu.Unlock()
+	r.rt.observe(TurnStartedEvent{Correlation: r.correlation(), Turn: turn})
+	if err := r.append(ctx, rec); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.openTurn.startDurable = true
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *submissionRun) appendTurnEnd(ctx context.Context, event pi.TurnEndEvent) error {
+	if err := r.flushDeltas(ctx); err != nil {
+		return err
+	}
+	r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: event.Turn})
+	rec := r.record(KindTurnEnded, &TurnEndedPayload{
+		Turn: event.Turn, Usage: event.Usage, Provider: event.Provider, Model: event.Model, StopReason: event.StopReason,
+	})
+	r.mu.Lock()
+	if r.openTurn == nil {
+		r.mu.Unlock()
+		return errors.New("turn end arrived without an open turn")
+	}
+	r.openTurn.end = &rec
+	r.mu.Unlock()
+	if err := r.append(ctx, rec); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.openTurn = nil
+	r.mu.Unlock()
+	return nil
+}
+
+// finalizeOpenTurn closes the current turn on every prompt exit. The start
+// record is retained until durable so a failed lifecycle append cannot leave
+// an end-only pair; end metadata stays unknown when no end event was consumed.
+func (r *submissionRun) finalizeOpenTurn(ctx context.Context) error {
+	r.mu.Lock()
+	open := r.openTurn
+	r.mu.Unlock()
+	if open == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if !open.startDurable {
+		if err := r.append(ctx, open.start); err != nil {
+			return fmt.Errorf("retry turn_started append: %w", err)
+		}
+		r.mu.Lock()
+		open.startDurable = true
+		r.mu.Unlock()
+	}
+	if open.end == nil {
+		var start TurnStartedPayload
+		if err := open.start.DecodePayload(&start); err != nil {
+			return err
+		}
+		rec := r.record(KindTurnEnded, &TurnEndedPayload{Turn: start.Turn})
+		rec.TurnID = open.start.TurnID
+		r.mu.Lock()
+		open.end = &rec
+		r.mu.Unlock()
+	}
+	if err := r.append(ctx, *open.end); err != nil {
+		return fmt.Errorf("finalize turn_ended append: %w", err)
+	}
+	r.mu.Lock()
+	if r.openTurn == open {
+		r.openTurn = nil
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 // correlation snapshots this run's correlation ids for events and OpInfo.
@@ -1213,6 +1312,68 @@ func (r *submissionRun) runRecovered(ctx context.Context, agent *pi.Agent, promp
 	}
 }
 
+func (c *coordinator) reconcileSubmissionTurns(ctx context.Context, sub Submission) error {
+	run := submissionRun{
+		rt: c.rt, sub: sub,
+		conv: Conversation{ID: sub.ConversationID, Key: sub.SessionKey},
+	}
+	return run.reconcileUnmatchedTurns(ctx)
+}
+
+// reconcileUnmatchedTurns closes durable turn_started records whose attempt
+// crashed before turn_ended landed. Existing pairs win, so reclaim and later
+// conversation drives are idempotent; unknown end metadata remains omitted.
+func (r *submissionRun) reconcileUnmatchedTurns(ctx context.Context) error {
+	recs, err := r.rt.store.ReadRecords(ctx, r.conv.ID, "")
+	if err != nil {
+		return fmt.Errorf("read records for turn reconciliation: %w", err)
+	}
+	ended := make(map[string]bool)
+	seen := make(map[string]bool)
+	var starts []Record
+	for _, rec := range recs {
+		switch rec.Kind {
+		case KindTurnStarted:
+			if rec.TurnID != "" && !seen[rec.TurnID] {
+				seen[rec.TurnID] = true
+				starts = append(starts, rec)
+			}
+		case KindTurnEnded:
+			ended[rec.TurnID] = true
+		}
+	}
+	var synthesized []Record
+	for _, start := range starts {
+		if ended[start.TurnID] {
+			continue
+		}
+		var payload TurnStartedPayload
+		if err := start.DecodePayload(&payload); err != nil {
+			return fmt.Errorf("decode turn_started for reconciliation: %w", err)
+		}
+		synthesized = append(synthesized, Record{
+			RecordEnvelope: RecordEnvelope{
+				ID:             newULID(),
+				Kind:           KindTurnEnded,
+				ConversationID: start.ConversationID,
+				Session:        start.Session,
+				SubmissionID:   start.SubmissionID,
+				TurnID:         start.TurnID,
+				AttemptID:      start.AttemptID,
+				Time:           time.Now(),
+			},
+			Payload: mustPayload(&TurnEndedPayload{Turn: payload.Turn}),
+		})
+	}
+	if len(synthesized) == 0 {
+		return nil
+	}
+	if err := r.append(ctx, synthesized...); err != nil {
+		return fmt.Errorf("append reconciled turn records: %w", err)
+	}
+	return nil
+}
+
 // reconcileDanglingToolCalls appends a synthesized error tool_outcome for
 // every assistant_tool_call on the active leaf path that has no matching
 // tool_outcome. A crash between the two records would otherwise replay a bare
@@ -1388,15 +1549,31 @@ func (r *submissionRun) promptOnce(ctx context.Context, agent *pi.Agent, msg pi.
 // consumeStream drains one prompt or resume stream into canonical records
 // and maps the terminal result: halt, interruption, suspension.
 func (r *submissionRun) consumeStream(ctx context.Context, agent *pi.Agent, op string, stream *pi.EventStream) error {
+	var recordErr error
 	for ev := range stream.Events {
+		if recordErr != nil {
+			// Reliable lifecycle delivery requires draining even after an append
+			// failure. Discard the aborted attempt's remaining events; the retained
+			// open turn is finalized below and the storage error fails the run.
+			continue
+		}
 		if err := r.consumeEvent(ctx, ev); err != nil {
-			// Record authoring must not lose events silently; stop the run.
+			recordErr = err
 			agent.Stop()
 			r.rt.logger.Error("author record from event", "submission", r.sub.ID, "error", err)
 		}
 	}
-	if err := r.flushDeltas(ctx); err != nil {
-		r.rt.logger.Error("flush trailing deltas", "submission", r.sub.ID, "error", err)
+	if recordErr == nil {
+		if err := r.flushDeltas(ctx); err != nil {
+			recordErr = err
+			r.rt.logger.Error("flush trailing deltas", "submission", r.sub.ID, "error", err)
+		}
+	}
+	if err := r.finalizeOpenTurn(ctx); err != nil {
+		return fmt.Errorf("%s: finalize open turn: %w", op, err)
+	}
+	if recordErr != nil {
+		return fmt.Errorf("%s: %w", op, recordErr)
 	}
 	result := <-stream.Done
 	if result.Err != nil {
@@ -1493,17 +1670,9 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 		r.rt.observe(DeltaEvent{Correlation: r.correlation(), Kind: KindAssistantThinkingDelta, Text: e.Delta})
 		return r.bufferDelta(ctx, KindAssistantThinkingDelta, e.Delta)
 	case pi.TurnStartEvent:
-		r.setTurnID(newULID())
-		r.rt.observe(TurnStartedEvent{Correlation: r.correlation(), Turn: e.Turn})
-		return r.append(ctx, r.record(KindTurnStarted, &TurnStartedPayload{Turn: e.Turn}))
+		return r.appendTurnStart(ctx, e.Turn)
 	case pi.TurnEndEvent:
-		r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: e.Turn})
-		if err := r.flushDeltas(ctx); err != nil {
-			return err
-		}
-		return r.append(ctx, r.record(KindTurnEnded, &TurnEndedPayload{
-			Turn: e.Turn, Usage: e.Usage, Provider: e.Provider, Model: e.Model, StopReason: e.StopReason,
-		}))
+		return r.appendTurnEnd(ctx, e)
 	case pi.SteerInjectedEvent:
 		return r.appendInjected(ctx, e.Message)
 	case pi.FollowUpInjectedEvent:

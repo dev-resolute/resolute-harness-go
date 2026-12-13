@@ -311,9 +311,23 @@ func (rt *Runtime) settledPayload(ctx context.Context, sub Submission) (SettledP
 	return SettledPayload{}, fmt.Errorf("submission %s settled without a submission_settled record", sub.ID)
 }
 
-// Records reads the conversation log from afterID (exclusive; "" reads from
-// the start) — the same replay the SSE transport serves.
+// Records reads the conversation log after the append position of afterID
+// (exclusive; "" reads from the start). Task spawn IDs are minted at admission
+// and can sort before records appended earlier, so lexical ID filtering would
+// skip them during SSE replay. Unknown offsets retain the store's ID semantics.
 func (rt *Runtime) Records(ctx context.Context, conversationID string, afterID string) ([]Record, error) {
+	if afterID == "" {
+		return rt.store.ReadRecords(ctx, conversationID, "")
+	}
+	recs, err := rt.store.ReadRecords(ctx, conversationID, "")
+	if err != nil {
+		return nil, err
+	}
+	for i, rec := range recs {
+		if rec.ID == afterID {
+			return recs[i+1:], nil
+		}
+	}
 	return rt.store.ReadRecords(ctx, conversationID, afterID)
 }
 
