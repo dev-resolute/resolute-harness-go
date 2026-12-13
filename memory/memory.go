@@ -409,6 +409,9 @@ func (s *Store) CancelSubmission(ctx context.Context, submissionID, reason strin
 		s.subs[sub.ID] = sub
 		return false, nil
 	case harness.StatusRunning:
+		if !sub.CancelRequested {
+			sub.LastError = reason
+		}
 		sub.CancelRequested = true
 		s.subs[sub.ID] = sub
 		return true, nil

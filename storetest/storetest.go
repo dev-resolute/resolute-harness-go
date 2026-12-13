@@ -763,10 +763,13 @@ func testCancelSubmissionTransitions(t *testing.T, s harness.Store) {
 	if !got.CancelRequested {
 		t.Fatalf("CancelRequested = false, want true")
 	}
+	if got.LastError != "orphan cascade" {
+		t.Fatalf("running cancel LastError = %q, want durable cancel reason", got.LastError)
+	}
 
 	// Re-cancelling a running submission is idempotent: still flagged, still
-	// running, no error.
-	wasRunning, err = s.CancelSubmission(ctx, running.ID, "orphan cascade")
+	// running, no error, and the first cancel provenance is retained.
+	wasRunning, err = s.CancelSubmission(ctx, running.ID, "operator kill")
 	if err != nil {
 		t.Fatalf("CancelSubmission(running, again): %v", err)
 	}
@@ -779,6 +782,9 @@ func testCancelSubmissionTransitions(t *testing.T, s harness.Store) {
 	}
 	if got.Status != harness.StatusRunning || !got.CancelRequested {
 		t.Fatalf("re-cancelled running = (status %q, CancelRequested %v), want (running, true)", got.Status, got.CancelRequested)
+	}
+	if got.LastError != "orphan cascade" {
+		t.Fatalf("re-cancelled running LastError = %q, want first reason retained", got.LastError)
 	}
 
 	// Terminalizing: the settlement CAS already won, the cancel loses.

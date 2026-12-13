@@ -32,6 +32,11 @@ var errLeaseLost = errors.New("lease lost to another attempt")
 // (cooperative halt at a turn boundary).
 var errDeadlineHalted = errors.New("durability timeout reached mid-run")
 
+// errOperatorCancelled interrupts an active attempt after Runtime.Cancel.
+var errOperatorCancelled = errors.New("operator cancellation requested")
+
+const operatorCancelMessage = "cancelled by operator"
+
 // errParentCancelled cancels a run whose parent settled terminally — the
 // orphan cascade (HARNESS-15) interrupts the orphaned child's attempt.
 var errParentCancelled = errors.New("parent settled; orphaned run cancelled")
@@ -107,6 +112,20 @@ type coordinator struct {
 	// (v1 single-process; multi-node fencing is deferred, ADR-0010).
 	runsMu sync.Mutex
 	runs   map[string]context.CancelCauseFunc
+}
+
+func operatorCancelPayload() SettledPayload {
+	return SettledPayload{Status: SettledFailed, Error: operatorCancelMessage, ErrorCode: SettledErrCancelledByOperator}
+}
+
+func cancelRequestedPayload(reason string) SettledPayload {
+	if reason == operatorCancelMessage {
+		return operatorCancelPayload()
+	}
+	if reason == "parent wait expired" {
+		return SettledPayload{Status: SettledFailed, Error: "cancelled: parent wait expired", ErrorCode: SettledErrCancelled}
+	}
+	return SettledPayload{Status: SettledFailed, Error: "cancelled: parent settled", ErrorCode: SettledErrCancelled}
 }
 
 func newCoordinator(rt *Runtime) *coordinator {
@@ -229,18 +248,22 @@ func (c *coordinator) reclaimExpired(ctx context.Context) {
 		}
 		if err == nil {
 			if sub.CancelRequested {
-				// Flagged for cancel (orphan cascade or wait expiry) but the
-				// owner's run cancel never landed. Release moved the row to
-				// queued; cancel settles it outright. No interleaved claim can
-				// win between the two v1-single-process: reclaim runs on the
-				// claim-loop goroutine.
-				if _, cerr := c.rt.store.CancelSubmission(ctx, sub.ID, "cancelled: parent settled"); cerr != nil {
+				// Flagged for cancel but the owner's run cancel never landed.
+				// Release moved the row to queued; cancel settles it outright.
+				// Preserve the durable first-cancel reason across this transition.
+				reason := sub.LastError
+				if reason == "" {
+					reason = "parent settled"
+				}
+				if _, cerr := c.rt.store.CancelSubmission(ctx, sub.ID, reason); cerr != nil {
 					// The row stays queued and flagged; the claim path
 					// (runSubmission) settles it instead.
 					c.rt.logger.Error("cancel reclaimed flagged submission", "submission", sub.ID, "error", cerr)
 					continue
 				}
-				c.settleCancelledChild(ctx, sub)
+				if err := c.settleCancelledSubmission(ctx, sub, cancelRequestedPayload(reason)); err != nil {
+					c.rt.logger.Error("settle cancelled reclaimed submission", "submission", sub.ID, "error", err)
+				}
 				continue
 			}
 			c.rt.logger.Info("reclaimed expired lease", "submission", sub.ID, "deadOwner", sub.OwnerID)
@@ -595,23 +618,10 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		return
 	}
 
-	// A row claimed with CancelRequested was flagged by the orphan cascade
-	// (or wait expiry) but its run cancel never landed — a shutdown
-	// released the flagged row, or the cascade found no registered run.
-	// Honor the flag: settle cancelled and never drive the attempt.
-	//
-	// The reason is approximate: CancelSubmission doesn't persist the
-	// cancel reason for running rows, so a flag from expireWait ("parent
-	// wait expired") also settles here — and at the post-register re-check
-	// and reclaim below — as "cancelled: parent settled" /
-	// cancelled_by_parent. Recording the true provenance needs a store
-	// change (the reason carried on the row); out of scope.
+	// A row claimed with CancelRequested was flagged but its run cancel never
+	// landed. Honor the durable first-cancel reason and never drive the attempt.
 	if sub.CancelRequested {
-		c.settleAndNotify(ctx, sub, SettledPayload{
-			Status:    SettledFailed,
-			Error:     "cancelled: parent settled",
-			ErrorCode: SettledErrCancelled,
-		}, logger)
+		c.settleAndNotify(ctx, sub, cancelRequestedPayload(sub.LastError), logger)
 		return
 	}
 
@@ -687,11 +697,7 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		// backstops if this read fails.
 		logger.Warn("post-register cancel re-check", "error", err)
 	} else if fresh.CancelRequested {
-		c.settleAndNotify(ctx, sub, SettledPayload{
-			Status:    SettledFailed,
-			Error:     "cancelled: parent settled",
-			ErrorCode: SettledErrCancelled,
-		}, logger)
+		c.settleAndNotify(ctx, sub, cancelRequestedPayload(fresh.LastError), logger)
 		return
 	}
 	heartbeatDone := c.startHeartbeat(runCtx, sub, cancelRun, logger)
@@ -714,6 +720,8 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		// Another attempt owns the submission now; ours must not settle or
 		// release.
 		logger.Warn("lease lost mid-run; abandoning attempt")
+	case errors.Is(context.Cause(runCtx), errOperatorCancelled):
+		c.settleAndNotify(ctx, sub, operatorCancelPayload(), logger)
 	case errors.Is(context.Cause(runCtx), errParentCancelled):
 		// The orphan cascade cancelled the run (the parent settled
 		// terminally): settle cancelled — distinct from the shutdown arm
@@ -919,17 +927,25 @@ func (c *coordinator) cancelLiveRun(childID string, cause error) {
 // settle path. The wake inside appendSettledRecordOnce is a guarded no-op:
 // the parent is settled by now.
 func (c *coordinator) settleCancelledChild(ctx context.Context, ch Submission) {
-	effective, err := c.appendSettledRecordOnce(ctx, ch, SettledPayload{
-		Status:    SettledFailed,
-		Error:     "cancelled: parent settled",
-		ErrorCode: SettledErrCancelled,
-	})
-	if err != nil {
+	if err := c.settleCancelledSubmission(ctx, ch, cancelRequestedPayload(ch.LastError)); err != nil {
 		c.rt.logger.Error("settle cancelled child", "child", ch.ID, "error", err)
-		return
 	}
-	c.rt.observe(SubmissionSettledEvent{Correlation: ch.correlation(), Payload: effective})
+}
+
+// settleCancelledSubmission lands the terminal record for a row already moved
+// to settled by CancelSubmission, then publishes settlement and applies the
+// same orphan policy as attempt-owned settlement.
+func (c *coordinator) settleCancelledSubmission(ctx context.Context, sub Submission, payload SettledPayload) error {
+	effective, err := c.appendSettledRecordOnce(ctx, sub, payload)
+	if err != nil {
+		return err
+	}
+	c.rt.observe(SubmissionSettledEvent{Correlation: sub.correlation(), Payload: effective})
 	c.rt.notifySettled()
+	if c.rt.limits.OnParentTerminal == CancelChildren {
+		c.cancelChildren(ctx, sub)
+	}
+	return nil
 }
 
 // driveAttempt runs the agent for one attempt, returning the validated

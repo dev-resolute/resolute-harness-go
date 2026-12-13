@@ -141,8 +141,9 @@ type SubmissionStore interface {
 	// CancelSubmission transitions a queued or waiting submission straight to
 	// settled (no attempt ever completes it), recording reason into
 	// LastError, and reports wasRunning=false. A running submission instead
-	// gets CancelRequested=true and wasRunning=true with no status change —
-	// the owning coordinator cancels the run context and settles it. Cancel
+	// gets CancelRequested=true and wasRunning=true with no status change; its
+	// first cancel reason is retained in LastError for recovery, and the owning
+	// coordinator cancels the run context and settles it. Cancel
 	// against a terminalizing or settled submission returns ErrClaimLost
 	// (already terminal).
 	CancelSubmission(ctx context.Context, submissionID, reason string) (wasRunning bool, err error)

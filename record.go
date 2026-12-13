@@ -210,7 +210,15 @@ const (
 	SettledErrResultInvalid SettledErrorCode = "result_schema_invalid"
 	// SettledErrCancelled means the submission was cancelled by the orphan
 	// cascade: its parent settled terminally (HARNESS-15).
-	SettledErrCancelled               SettledErrorCode = "cancelled_by_parent"
+	SettledErrCancelled SettledErrorCode = "cancelled_by_parent"
+	// SettledErrCancelledByOperator means Runtime.Cancel terminally cancelled
+	// the submission before a different terminal outcome won settlement.
+	SettledErrCancelledByOperator SettledErrorCode = "cancelled_by_operator"
+	// The remaining bounded causes are authored by policy and execution
+	// integrations; recovery preserves them like every other terminal cause.
+	SettledErrRogueLoopDetected       SettledErrorCode = "rogue_loop_detected"
+	SettledErrToolFailed              SettledErrorCode = "tool_failed"
+	SettledErrEgressDenied            SettledErrorCode = "egress_denied"
 	SettledErrBudgetTurns             SettledErrorCode = "budget_exceeded_turns"
 	SettledErrBudgetToolCalls         SettledErrorCode = "budget_exceeded_tool_calls"
 	SettledErrBudgetDuration          SettledErrorCode = "budget_exceeded_duration"

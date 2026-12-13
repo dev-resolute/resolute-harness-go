@@ -678,10 +678,13 @@ func (s *Store) CancelSubmission(ctx context.Context, submissionID, reason strin
 		}
 	case harness.StatusRunning:
 		// A running submission is only flagged; the owning coordinator
-		// cancels the run context and settles it.
+		// cancels the run context and settles it. Retain the first reason so
+		// recovery can reproduce the same bounded terminal cause.
 		if _, err := conn.ExecContext(ctx, `
-			UPDATE submissions SET cancel_requested = 1 WHERE id = ?`,
-			submissionID); err != nil {
+			UPDATE submissions SET cancel_requested = 1,
+				last_error = CASE WHEN cancel_requested = 0 THEN ? ELSE last_error END
+			WHERE id = ?`,
+			reason, submissionID); err != nil {
 			return false, fmt.Errorf("cancel %s: %w", submissionID, err)
 		}
 		wasRunning = true
