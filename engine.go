@@ -861,11 +861,13 @@ func (c *coordinator) driveAttempt(ctx context.Context, sub Submission, cfg Agen
 		return nil, false, fmt.Errorf("resolve conversation for %s: %w", sub.SessionKey, err)
 	}
 	run := &submissionRun{
-		rt:       c.rt,
-		sub:      sub,
-		conv:     conv,
-		cfg:      cfg,
-		deadline: deadline,
+		rt:            c.rt,
+		sub:           sub,
+		conv:          conv,
+		cfg:           cfg,
+		deadline:      deadline,
+		now:           time.Now,
+		toolDurations: make(map[string]int64),
 	}
 	if err := run.drive(ctx); err != nil {
 		return nil, false, err
@@ -968,9 +970,11 @@ type submissionRun struct {
 	cfg      AgentRuntimeConfig
 	deadline time.Time
 
-	mu     sync.Mutex
-	turnID string
-	halted bool
+	mu            sync.Mutex
+	turnID        string
+	halted        bool
+	now           func() time.Time
+	toolDurations map[string]int64
 
 	// lastAssistantText is the most recent completed assistant text message
 	// — the candidate for structured-result validation.
@@ -1491,8 +1495,15 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 	case pi.TurnStartEvent:
 		r.setTurnID(newULID())
 		r.rt.observe(TurnStartedEvent{Correlation: r.correlation(), Turn: e.Turn})
+		return r.append(ctx, r.record(KindTurnStarted, &TurnStartedPayload{Turn: e.Turn}))
 	case pi.TurnEndEvent:
 		r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: e.Turn})
+		if err := r.flushDeltas(ctx); err != nil {
+			return err
+		}
+		return r.append(ctx, r.record(KindTurnEnded, &TurnEndedPayload{
+			Turn: e.Turn, Usage: e.Usage, Provider: e.Provider, Model: e.Model, StopReason: e.StopReason,
+		}))
 	case pi.SteerInjectedEvent:
 		return r.appendInjected(ctx, e.Message)
 	case pi.FollowUpInjectedEvent:
@@ -1571,12 +1582,21 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 			r.rt.logger.Warn("suspend result without spawn data; authoring outcome normally",
 				"submission", r.sub.ID, "callId", e.CallID, "tool", e.ToolName)
 		}
+		r.mu.Lock()
+		duration, measured := r.toolDurations[e.CallID]
+		delete(r.toolDurations, e.CallID)
+		r.mu.Unlock()
+		var durationMs *int64
+		if measured {
+			durationMs = &duration
+		}
 		rec := r.record(KindToolOutcome, &ToolOutcomePayload{
-			CallID:   e.CallID,
-			ToolName: e.ToolName,
-			Content:  e.Result.Content,
-			Data:     e.Result.Data,
-			IsError:  e.Result.IsError,
+			CallID:     e.CallID,
+			ToolName:   e.ToolName,
+			Content:    e.Result.Content,
+			Data:       e.Result.Data,
+			IsError:    e.Result.IsError,
+			DurationMs: durationMs,
 		})
 		return r.append(ctx, rec)
 	case pi.MessageEndEvent:
@@ -1712,9 +1732,10 @@ func (p *interceptedProvider) Stream(ctx context.Context, req llm.LLMRequest) ll
 }
 
 // interceptedTools wraps each registered tool so the OpTool interceptor
-// boundary covers every execution — including the injected task tool.
+// boundary and exact duration measurement cover every execution — including
+// the injected task tool.
 func (r *submissionRun) interceptedTools(tools []pi.RegisteredTool) []pi.RegisteredTool {
-	if len(r.rt.interceptors) == 0 || len(tools) == 0 {
+	if len(tools) == 0 {
 		return tools
 	}
 	out := make([]pi.RegisteredTool, len(tools))
@@ -1736,12 +1757,45 @@ func (t *interceptedTool) Schema() json.RawMessage { return t.inner.Schema() }
 func (t *interceptedTool) IsSequential() bool      { return t.inner.IsSequential() }
 
 func (t *interceptedTool) Execute(ctx context.Context, callID string, args json.RawMessage) (pi.ToolResult, error) {
+	return t.execute(ctx, callID, args, nil)
+}
+
+// ExecuteStream preserves streaming tools' optional update capability.
+func (t *interceptedTool) ExecuteStream(ctx context.Context, callID string, args json.RawMessage, emit func(pi.ToolResult)) (pi.ToolResult, error) {
+	return t.execute(ctx, callID, args, emit)
+}
+
+// ToolConstrainedSampling preserves the optional provider-sampling capability.
+func (t *interceptedTool) ToolConstrainedSampling() *llm.ConstrainedSampling {
+	if inner, ok := t.inner.(interface {
+		ToolConstrainedSampling() *llm.ConstrainedSampling
+	}); ok {
+		return inner.ToolConstrainedSampling()
+	}
+	return nil
+}
+
+func (t *interceptedTool) execute(ctx context.Context, callID string, args json.RawMessage, emit func(pi.ToolResult)) (pi.ToolResult, error) {
 	op := OpInfo{Kind: OpTool, Correlation: t.run.correlation(), ToolName: t.inner.Name(), CallID: callID}
+	started := t.run.now()
 	var result pi.ToolResult
 	err := t.run.rt.intercept(ctx, op, func(c context.Context) error {
 		var xerr error
-		result, xerr = t.inner.Execute(c, callID, args)
+		if streamer, ok := t.inner.(interface {
+			ExecuteStream(context.Context, string, json.RawMessage, func(pi.ToolResult)) (pi.ToolResult, error)
+		}); emit != nil && ok {
+			result, xerr = streamer.ExecuteStream(c, callID, args, emit)
+		} else {
+			result, xerr = t.inner.Execute(c, callID, args)
+		}
 		return xerr
 	})
+	duration := t.run.now().Sub(started).Milliseconds()
+	t.run.mu.Lock()
+	if t.run.toolDurations == nil {
+		t.run.toolDurations = make(map[string]int64)
+	}
+	t.run.toolDurations[callID] = duration
+	t.run.mu.Unlock()
 	return result, err
 }

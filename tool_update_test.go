@@ -27,9 +27,8 @@ func streamerTool() pi.RegisteredTool {
 	})
 }
 
-// preExistingRecordKinds is the full v1 record kind set (record.go:18-28).
-// ToolCallUpdatedEvent must never author a record, so every record kind
-// observed after a run must be a member of this set.
+// preExistingRecordKinds is the canonical record kind set. Tool updates have
+// no kind of their own and must never author a durable record.
 func preExistingRecordKinds() map[harness.RecordKind]bool {
 	return map[harness.RecordKind]bool{
 		harness.KindConversationCreated:       true,
@@ -39,6 +38,8 @@ func preExistingRecordKinds() map[harness.RecordKind]bool {
 		harness.KindAssistantTextDelta:        true,
 		harness.KindAssistantThinkingDelta:    true,
 		harness.KindAssistantToolCall:         true,
+		harness.KindTurnStarted:               true,
+		harness.KindTurnEnded:                 true,
 		harness.KindToolOutcome:               true,
 		harness.KindAssistantMessageCompleted: true,
 		harness.KindCompaction:                true,

@@ -3,14 +3,17 @@ package harness_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	pi "github.com/dev-resolute/resolute-agent-core-go"
 	llm "github.com/dev-resolute/resolute-llm-go"
 	"github.com/dev-resolute/resolute-llm-go/mock"
 
@@ -22,7 +25,7 @@ import (
 // engineConfig builds a Runtime config with tightened engine timings so
 // crash and lease tests need no long sleeps. cfgFn may adjust the agent
 // runtime config (budgets etc.).
-func engineConfig(provider *mock.MockProvider, store harness.Store, cfgFn func(*harness.AgentRuntimeConfig)) harness.Config {
+func engineConfig(provider llm.LLMProvider, store harness.Store, cfgFn func(*harness.AgentRuntimeConfig)) harness.Config {
 	return harness.Config{
 		Agents: map[string]harness.AgentDefinition{
 			"support": {
@@ -658,6 +661,311 @@ func TestRestartOverSameSQLiteStoreResumes(t *testing.T) {
 	if !sawFinal {
 		t.Fatal("final assistant message from the restarted attempt not found in the stream")
 	}
+}
+
+// telemetryProvider scripts lossless provider events by call number.
+type telemetryProvider struct {
+	calls   atomic.Int32
+	respond func(int, func(llm.LLMEvent) error) ([]llm.Message, error)
+}
+
+func (p *telemetryProvider) Name() string { return "mock" }
+func (p *telemetryProvider) Capabilities(string) llm.ProviderCapabilities {
+	return llm.ProviderCapabilities{}
+}
+func (p *telemetryProvider) Stream(ctx context.Context, req llm.LLMRequest) llm.EventStream {
+	return llm.Run(ctx, req, func(_ context.Context, _ llm.LLMRequest, emit func(llm.LLMEvent) error, _ map[string]string, _ func(int, map[string]string)) ([]llm.Message, error) {
+		return p.respond(int(p.calls.Add(1)), emit)
+	})
+}
+
+func telemetryUsage(call int) pi.Usage {
+	return pi.Usage{
+		InputTokens: 100 + call, CacheReadTokens: 200 + call, CacheWriteTokens: 300 + call,
+		OutputTokens: 400 + call, ThinkingTokens: 500 + call, PromptTokens: 600 + call,
+	}
+}
+
+func emitTelemetryUsage(emit func(llm.LLMEvent) error, usage pi.Usage) error {
+	return emit(llm.UsageEvent{
+		InputTokens: usage.InputTokens, CacheReadTokens: usage.CacheReadTokens, CacheWriteTokens: usage.CacheWriteTokens,
+		OutputTokens: usage.OutputTokens, ThinkingTokens: usage.ThinkingTokens, PromptTokens: usage.PromptTokens,
+	})
+}
+
+func emitTelemetryText(emit func(llm.LLMEvent) error, text string, usage pi.Usage) error {
+	if text != "" {
+		if err := emit(llm.TextDeltaEvent{Delta: text}); err != nil {
+			return err
+		}
+	}
+	if err := emitTelemetryUsage(emit, usage); err != nil {
+		return err
+	}
+	return emit(llm.MessageEndEvent{StopReason: llm.StopReasonStop})
+}
+
+func telemetryTextMessage(text string) []llm.Message {
+	return []llm.Message{{Role: "assistant", Content: llm.TextContent{Text: text}}}
+}
+
+func dispatchTelemetryPrompt(t *testing.T, rt *harness.Runtime, message harness.DispatchMessage) (harness.DispatchResult, harness.SettledPayload, []harness.Record) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := rt.Dispatch(ctx, harness.Dispatch{Agent: "support", Instance: "acme", Message: message})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	settled, err := rt.Wait(ctx, res.SubmissionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	recs, err := rt.Records(ctx, res.ConversationID, "")
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	return res, settled, recs
+}
+
+type durableTurnEnd struct {
+	rec     harness.Record
+	payload harness.TurnEndedPayload
+}
+
+func durableTurnEnds(t *testing.T, recs []harness.Record, submissionID string) []durableTurnEnd {
+	t.Helper()
+	var out []durableTurnEnd
+	for _, rec := range recs {
+		if rec.Kind != harness.KindTurnEnded || rec.SubmissionID != submissionID {
+			continue
+		}
+		var p harness.TurnEndedPayload
+		if err := rec.DecodePayload(&p); err != nil {
+			t.Fatalf("decode turn_ended: %v", err)
+		}
+		out = append(out, durableTurnEnd{rec: rec, payload: p})
+	}
+	return out
+}
+
+func assertTurnStarted(t *testing.T, recs []harness.Record, ended durableTurnEnd, turn int) {
+	t.Helper()
+	for _, rec := range recs {
+		if rec.Kind != harness.KindTurnStarted || rec.TurnID != ended.rec.TurnID {
+			continue
+		}
+		var p harness.TurnStartedPayload
+		if err := rec.DecodePayload(&p); err != nil {
+			t.Fatalf("decode turn_started: %v", err)
+		}
+		if p.Turn != turn || rec.AttemptID != ended.rec.AttemptID || rec.Time.IsZero() || ended.rec.Time.Before(rec.Time) {
+			t.Fatalf("turn_started = %+v / envelope %+v, ended envelope %+v", p, rec.RecordEnvelope, ended.rec.RecordEnvelope)
+		}
+		return
+	}
+	t.Fatalf("no turn_started matches turnId %s", ended.rec.TurnID)
+}
+
+func assertTurnMetadata(t *testing.T, got durableTurnEnd, turn int, usage pi.Usage, stop llm.StopReason) {
+	t.Helper()
+	if got.rec.TurnID == "" || got.rec.AttemptID == "" || got.rec.Time.IsZero() {
+		t.Fatalf("turn_ended envelope = %+v, want turn/attempt/time", got.rec.RecordEnvelope)
+	}
+	p := got.payload
+	if p.Turn != turn || p.Provider != "mock" || p.Model != "test-model" || p.StopReason != stop {
+		t.Fatalf("turn_ended payload = %+v, want turn %d, mock/test-model, stop %q", p, turn, stop)
+	}
+	if p.Usage == nil || *p.Usage != usage {
+		t.Fatalf("turn_ended usage = %+v, want %+v", p.Usage, usage)
+	}
+}
+
+func TestCanonicalTurnsIncludeEmptyFailedAndToolOnlyTurns(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			if err := emitTelemetryUsage(emit, telemetryUsage(call)); err != nil {
+				return nil, err
+			}
+			return nil, emit(llm.MessageEndEvent{StopReason: llm.StopReasonStop})
+		}}
+		rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+		res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.UserMessage("empty please"))
+		if settled.Status != harness.SettledSucceeded {
+			t.Fatalf("settled = %+v, want success", settled)
+		}
+		ends := durableTurnEnds(t, recs, res.SubmissionID)
+		if len(ends) != 1 {
+			t.Fatalf("turn_ended records = %d, want 1", len(ends))
+		}
+		assertTurnMetadata(t, ends[0], 1, telemetryUsage(1), llm.StopReasonStop)
+		assertTurnStarted(t, recs, ends[0], 1)
+		if countKind(recs, harness.KindAssistantMessageCompleted) != 0 {
+			t.Fatal("empty turn unexpectedly authored an assistant message")
+		}
+	})
+
+	t.Run("failed and retried attempts", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			usage := telemetryUsage(call)
+			if call == 1 {
+				if err := emitTelemetryUsage(emit, usage); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("upstream 503")
+			}
+			if err := emitTelemetryText(emit, "recovered", usage); err != nil {
+				return nil, err
+			}
+			return telemetryTextMessage("recovered"), nil
+		}}
+		rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+		res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.UserMessage("retry please"))
+		if settled.Status != harness.SettledSucceeded {
+			t.Fatalf("settled = %+v, want success after retry", settled)
+		}
+		ends := durableTurnEnds(t, recs, res.SubmissionID)
+		if len(ends) != 2 || ends[0].rec.AttemptID == ends[1].rec.AttemptID {
+			t.Fatalf("turn ends = %+v, want two attempts", ends)
+		}
+		assertTurnMetadata(t, ends[0], 1, telemetryUsage(1), llm.StopReasonUnknown)
+		assertTurnMetadata(t, ends[1], 1, telemetryUsage(2), llm.StopReasonStop)
+		assertTurnStarted(t, recs, ends[0], 1)
+		assertTurnStarted(t, recs, ends[1], 1)
+	})
+
+	t.Run("Tool only", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			usage := telemetryUsage(call)
+			if call == 1 {
+				tc := llm.ToolCallContent{CallID: "weather-1", ToolName: "get_weather", Args: json.RawMessage(`{"city":"Berlin"}`)}
+				if err := emit(llm.ToolCallEndEvent{CallID: tc.CallID, ToolName: tc.ToolName, Args: tc.Args}); err != nil {
+					return nil, err
+				}
+				if err := emitTelemetryUsage(emit, usage); err != nil {
+					return nil, err
+				}
+				if err := emit(llm.MessageEndEvent{StopReason: llm.StopReasonToolUse}); err != nil {
+					return nil, err
+				}
+				return []llm.Message{{Role: "assistant", Content: tc}}, nil
+			}
+			if err := emitTelemetryText(emit, "sunny", usage); err != nil {
+				return nil, err
+			}
+			return telemetryTextMessage("sunny"), nil
+		}}
+		rt := newTestRuntimeWithTools(t, provider)
+		res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.UserMessage("weather?"))
+		if settled.Status != harness.SettledSucceeded {
+			t.Fatalf("settled = %+v, want success", settled)
+		}
+		ends := durableTurnEnds(t, recs, res.SubmissionID)
+		if len(ends) != 2 {
+			t.Fatalf("turn_ended records = %d, want Tool-only and final turns", len(ends))
+		}
+		assertTurnMetadata(t, ends[0], 1, telemetryUsage(1), llm.StopReasonToolUse)
+		assertTurnMetadata(t, ends[1], 2, telemetryUsage(2), llm.StopReasonStop)
+		assertTurnStarted(t, recs, ends[0], 1)
+		assertTurnStarted(t, recs, ends[1], 2)
+		for _, rec := range recs {
+			if (rec.Kind == harness.KindAssistantToolCall || rec.Kind == harness.KindToolOutcome) && rec.TurnID != ends[0].rec.TurnID {
+				t.Fatalf("%s turnId = %q, want Tool-only turn %q", rec.Kind, rec.TurnID, ends[0].rec.TurnID)
+			}
+		}
+	})
+
+	t.Run("overflow retry and compaction", func(t *testing.T) {
+		provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+			usage := telemetryUsage(call)
+			switch call {
+			case 1:
+				text := strings.Repeat(longAnswer, 4)
+				return telemetryTextMessage(text), emitTelemetryText(emit, text, usage)
+			case 2:
+				if err := emitTelemetryUsage(emit, usage); err != nil {
+					return nil, err
+				}
+				return nil, overflowErr
+			case 3:
+				return telemetryTextMessage("compact summary"), emitTelemetryText(emit, "compact summary", usage)
+			default:
+				return telemetryTextMessage("done after compaction"), emitTelemetryText(emit, "done after compaction", usage)
+			}
+		}}
+		rt, _ := recoveryRuntime(t, provider, 0)
+		_, first, _ := dispatchTelemetryPrompt(t, rt, harness.UserMessage("plan the migration"))
+		if first.Status != harness.SettledSucceeded {
+			t.Fatalf("first settled = %+v", first)
+		}
+		res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.UserMessage("now execute it"))
+		if settled.Status != harness.SettledSucceeded {
+			t.Fatalf("settled = %+v, want compact-and-retry success", settled)
+		}
+		ends := durableTurnEnds(t, recs, res.SubmissionID)
+		if len(ends) != 2 || ends[0].rec.AttemptID != ends[1].rec.AttemptID || ends[0].rec.TurnID == ends[1].rec.TurnID {
+			t.Fatalf("turn ends = %+v, failed and retried turns need one attempt and distinct turns", ends)
+		}
+		assertTurnMetadata(t, ends[0], 1, telemetryUsage(2), llm.StopReasonUnknown)
+		assertTurnMetadata(t, ends[1], 1, telemetryUsage(4), llm.StopReasonStop)
+		var compactions int
+		for _, rec := range recs {
+			if rec.Kind != harness.KindCompaction || rec.SubmissionID != res.SubmissionID {
+				continue
+			}
+			compactions++
+			var p harness.CompactionPayload
+			if err := rec.DecodePayload(&p); err != nil {
+				t.Fatalf("decode compaction: %v", err)
+			}
+			if p.Usage == nil || *p.Usage != telemetryUsage(3) || rec.AttemptID != ends[0].rec.AttemptID || rec.TurnID != ends[0].rec.TurnID {
+				t.Fatalf("compaction = %+v / envelope %+v, want attributable usage %+v", p, rec.RecordEnvelope, telemetryUsage(3))
+			}
+		}
+		if compactions != 1 {
+			t.Fatalf("compaction records = %d, want 1", compactions)
+		}
+	})
+}
+
+func TestStructuredSettlementResultIsPreserved(t *testing.T) {
+	provider := &telemetryProvider{respond: func(call int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+		text := "not JSON"
+		if call > 1 {
+			text = `{"severity":"high","component":"auth"}`
+		}
+		if err := emitTelemetryText(emit, text, telemetryUsage(call)); err != nil {
+			return nil, err
+		}
+		return telemetryTextMessage(text), nil
+	}}
+	rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+	res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.DispatchMessage{
+		Kind: harness.InboundUser, Body: "triage", ResultSchema: json.RawMessage(severitySchema),
+	})
+	if settled.Status != harness.SettledSucceeded || string(settled.Result) != `{"severity":"high","component":"auth"}` {
+		t.Fatalf("settled = %+v, want preserved structured result", settled)
+	}
+	ends := durableTurnEnds(t, recs, res.SubmissionID)
+	if len(ends) != 2 || ends[0].rec.AttemptID != ends[1].rec.AttemptID || ends[0].rec.TurnID == ends[1].rec.TurnID {
+		t.Fatalf("corrective turn ends = %+v, want two turns in one attempt", ends)
+	}
+	assertTurnMetadata(t, ends[0], 1, telemetryUsage(1), llm.StopReasonStop)
+	assertTurnMetadata(t, ends[1], 1, telemetryUsage(2), llm.StopReasonStop)
+	for _, rec := range recs {
+		if rec.Kind != harness.KindSubmissionSettled || rec.SubmissionID != res.SubmissionID {
+			continue
+		}
+		var p harness.SettledPayload
+		if err := rec.DecodePayload(&p); err != nil {
+			t.Fatalf("decode settled: %v", err)
+		}
+		if string(p.Result) != string(settled.Result) {
+			t.Fatalf("settled record result = %s, Wait result = %s", p.Result, settled.Result)
+		}
+		return
+	}
+	t.Fatal("submission_settled record not found")
 }
 
 // waitForRecordKind polls until a record of the given kind is durable in the

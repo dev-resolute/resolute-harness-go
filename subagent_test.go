@@ -292,19 +292,19 @@ func TestTaskToolAdmitsChildAndSuspends(t *testing.T) {
 		t.Errorf("child dispatch id = %q, want %q", childSub.ID, want)
 	}
 
-	// Parent log: assistant_tool_call immediately followed by task_spawned;
-	// no tool_outcome — the pending call is the suspension point. (The
-	// reconciler cannot synthesize one here: the waiting parent heads its
-	// session queue, so no drive scans this conversation while the child is
-	// unsettled. Task 10 pins the exempt-by-design scan.)
+	// Parent log: assistant_tool_call precedes task_spawned (turn lifecycle
+	// records may interleave); no tool_outcome — the pending call is the
+	// suspension point. (The reconciler cannot synthesize one here: the
+	// waiting parent heads its session queue, so no drive scans this
+	// conversation while the child is unsettled.)
 	recs, err := rt.Records(ctx, res.ConversationID, "")
 	if err != nil {
 		t.Fatalf("Records(parent): %v", err)
 	}
 	callIdx := findRecord(recs, harness.KindAssistantToolCall)
 	spawnIdx := findRecord(recs, harness.KindTaskSpawned)
-	if callIdx < 0 || spawnIdx != callIdx+1 {
-		t.Fatalf("record order: call at %d, spawn at %d, want spawn immediately after call", callIdx, spawnIdx)
+	if callIdx < 0 || spawnIdx <= callIdx {
+		t.Fatalf("record order: call at %d, spawn at %d, want call before spawn", callIdx, spawnIdx)
 	}
 	assertCallSpawnAdjacency(t, recs)
 	if n := countKind(recs, harness.KindToolOutcome); n != 0 {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	pi "github.com/dev-resolute/resolute-agent-core-go"
+	llm "github.com/dev-resolute/resolute-llm-go"
 )
 
 // RecordKind identifies the type of a canonical record. The SSE wire format
@@ -22,6 +23,8 @@ const (
 	KindAssistantTextDelta        RecordKind = "assistant_text_delta"
 	KindAssistantThinkingDelta    RecordKind = "assistant_thinking_delta"
 	KindAssistantToolCall         RecordKind = "assistant_tool_call"
+	KindTurnStarted               RecordKind = "turn_started"
+	KindTurnEnded                 RecordKind = "turn_ended"
 	KindToolOutcome               RecordKind = "tool_outcome"
 	KindAssistantMessageCompleted RecordKind = "assistant_message_completed"
 	KindCompaction                RecordKind = "compaction"
@@ -141,15 +144,32 @@ type AssistantToolCallPayload struct {
 	ThoughtSignature []byte          `json:"thoughtSignature,omitempty"`
 }
 
+// TurnStartedPayload is the payload of a turn_started record. TurnID,
+// AttemptID, and the start timestamp live on the record envelope.
+type TurnStartedPayload struct {
+	Turn int `json:"turn"`
+}
+
+// TurnEndedPayload is the payload of a turn_ended record. Usage is nil when
+// the provider reported none; unknown metadata is never replaced with zero.
+type TurnEndedPayload struct {
+	Turn       int            `json:"turn"`
+	Provider   string         `json:"provider,omitempty"`
+	Model      string         `json:"model,omitempty"`
+	StopReason llm.StopReason `json:"stopReason,omitempty"`
+	Usage      *pi.Usage      `json:"usage,omitempty"`
+}
+
 // ToolOutcomePayload is the payload of a tool_outcome record. It carries the
 // full pi.ToolResult in wire form, correlated to its assistant_tool_call by
 // CallID.
 type ToolOutcomePayload struct {
-	CallID   string          `json:"callId"`
-	ToolName string          `json:"toolName"`
-	Content  string          `json:"content,omitempty"`
-	Data     json.RawMessage `json:"data,omitempty"`
-	IsError  bool            `json:"isError,omitempty"`
+	CallID     string          `json:"callId"`
+	ToolName   string          `json:"toolName"`
+	Content    string          `json:"content,omitempty"`
+	Data       json.RawMessage `json:"data,omitempty"`
+	IsError    bool            `json:"isError,omitempty"`
+	DurationMs *int64          `json:"durationMs,omitempty"`
 }
 
 // AssistantMessageCompletedPayload is the payload of an
@@ -234,6 +254,8 @@ func (*ThinkingDeltaPayload) payloadKind() RecordKind     { return KindAssistant
 func (*UserMessagePayload) payloadKind() RecordKind       { return KindUserMessage }
 func (*SignalPayload) payloadKind() RecordKind            { return KindSignal }
 func (*AssistantToolCallPayload) payloadKind() RecordKind { return KindAssistantToolCall }
+func (*TurnStartedPayload) payloadKind() RecordKind       { return KindTurnStarted }
+func (*TurnEndedPayload) payloadKind() RecordKind         { return KindTurnEnded }
 func (*ToolOutcomePayload) payloadKind() RecordKind       { return KindToolOutcome }
 func (*AssistantMessageCompletedPayload) payloadKind() RecordKind {
 	return KindAssistantMessageCompleted
