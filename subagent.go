@@ -415,9 +415,9 @@ func spawnRecordRepair(ctx context.Context, rt *Runtime, parent Submission, chil
 // reconcileSpawnRecords repairs missing task_spawned records from durable
 // child state at park time and reports whether the suspension should park.
 //
-// The consumer authors task_spawned from ToolCallEndEvent.Data, which rides
-// agent-core's lossy event channel (events drop after 100ms of
-// backpressure): a dropped event strands an admitted child with no spawn
+// The consumer authors task_spawned from ToolCallEndEvent.Data. It discards
+// events once an append has failed, and agent-core before v0.14.1 dropped them
+// under backpressure: a lost event strands an admitted child with no spawn
 // record, and pendingSpawns never sees it. The durable source of truth is
 // the child submission itself — Dispatch writes
 // ParentSubmissionID/ParentCallID synchronously at admission, and the child
