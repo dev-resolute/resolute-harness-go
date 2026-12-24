@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.1] - 2026-12-24
+
+### Fixed
+
+- **A tool call with cut-off arguments no longer crashes the process.** A
+  provider that passed on arguments that aren't valid JSON made the engine
+  panic while recording the call, which took every session in the process down.
+  With agent-core v0.14.1, only that call fails, and the model is told why. The
+  record has `{}` in place of the arguments.
+- **A refused call gets its `tool_outcome`.** Calls that agent-core turns down
+  before executing them, such as those to an unknown tool, had none. The next
+  submission then took them for interrupted ones. Observers get a
+  `ToolCallEndedEvent` for them too.
+- **A slow store no longer costs records.** agent-core v0.14.1 waits for the
+  engine instead of dropping tool calls, their results and answers.
+
 ## [0.6.3] - 2026-10-14
 
 ### Changed

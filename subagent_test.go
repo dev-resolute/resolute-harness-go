@@ -966,8 +966,8 @@ func TestTaskToolSanitizesCallIDCollisions(t *testing.T) {
 	}
 }
 
-// A ToolCallEndEvent lost to agent-core's lossy event channel (dropped
-// after 100ms of backpressure) never reaches the consumer, so no
+// A ToolCallEndEvent lost on its way to the consumer (agent-core before
+// v0.14.1 dropped it after 100ms of backpressure) never reaches it, so no
 // task_spawned is authored even though Dispatch admitted the child.
 // Park-time reconciliation repairs the record from durable child state —
 // recovering the SpawnRecordID from the child conversation's ParentRef —

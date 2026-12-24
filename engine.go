@@ -1140,8 +1140,8 @@ type submissionRun struct {
 	// attempt (authored by the consumer, or already durable from a prior
 	// admission). It feeds the park gate in reconcileSpawnRecords
 	// (children-existence || pendingSpawns; HARNESS-15 re-review) as
-	// belt-and-braces — the spawn payload rides agent-core's lossy event
-	// channel, so this count alone cannot be trusted. Same
+	// belt-and-braces — the consumer discards events once an append has
+	// failed, so this count alone cannot be trusted. Same
 	// single-goroutine invariant as suspended.
 	pendingSpawns int
 
@@ -1487,7 +1487,7 @@ func (r *submissionRun) drive(ctx context.Context) error {
 	}
 	if r.suspended {
 		// Park-time reconciliation (HARNESS-15 re-review): repair any spawn
-		// record the lossy event channel dropped, from durable child state,
+		// record the consumer didn't author, from durable child state,
 		// then decide. Parking skips result validation — no final answer
 		// this attempt; a genuine bare suspend falls through and settles
 		// normally.
@@ -1847,8 +1847,8 @@ func (r *submissionRun) consumeStream(ctx context.Context, agent *pi.Agent, op s
 	}
 	if result.Suspended {
 		// Propagate the suspension regardless of pendingSpawns: the spawn
-		// payload rides agent-core's lossy event channel, so a dropped
-		// ToolCallEndEvent leaves pendingSpawns at zero with a live child.
+		// payload rides agent-core's event channel, so a ToolCallEndEvent
+		// that wasn't consumed leaves pendingSpawns at zero with a live child.
 		// drive's park-time reconciliation makes the park/settle decision
 		// from durable child state.
 		r.suspended = true
@@ -1964,6 +1964,19 @@ func (r *submissionRun) consumeEvent(ctx context.Context, ev pi.AgentEvent) erro
 	case pi.ToolUpdateEvent:
 		r.rt.observe(ToolCallUpdatedEvent{Correlation: r.correlation(), CallID: e.CallID, ToolName: e.Name, Result: e.Result})
 		return nil
+	case pi.ToolErrorEvent:
+		// The call was refused before it was executed, so no ToolCallEndEvent
+		// follows. Without an outcome, it would pass for an interrupted call.
+		r.rt.observe(ToolCallEndedEvent{Correlation: r.correlation(), CallID: e.CallID, ToolName: e.ToolName, IsError: true})
+		if err := r.flushDeltas(ctx); err != nil {
+			return err
+		}
+		return r.append(ctx, r.record(KindToolOutcome, &ToolOutcomePayload{
+			CallID:   e.CallID,
+			ToolName: e.ToolName,
+			Content:  e.Error.Error(),
+			IsError:  true,
+		}))
 	case pi.ToolCallEndEvent:
 		r.rt.observe(ToolCallEndedEvent{Correlation: r.correlation(), CallID: e.CallID, ToolName: e.ToolName, IsError: e.Result.IsError})
 		if err := r.flushDeltas(ctx); err != nil {
