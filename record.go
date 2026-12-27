@@ -214,6 +214,16 @@ const (
 	// SettledErrCancelledByOperator means Runtime.Cancel terminally cancelled
 	// the submission before a different terminal outcome won settlement.
 	SettledErrCancelledByOperator SettledErrorCode = "cancelled_by_operator"
+	// SettledErrModelKeyRejected means the model provider refused the API key
+	// or credentials. Retrying cannot help, so it settles on the first attempt.
+	SettledErrModelKeyRejected SettledErrorCode = "model_key_rejected"
+	// SettledErrModelNotFound means the model provider knows no such model or
+	// endpoint. It settles on the first attempt.
+	SettledErrModelNotFound SettledErrorCode = "model_not_found"
+	// SettledErrModelUnreachable means the attempt budget was exhausted and
+	// the last attempt got no answer from the model provider at all: its
+	// address did not resolve, refused the connection, or timed out.
+	SettledErrModelUnreachable SettledErrorCode = "model_unreachable"
 	// The remaining bounded causes are authored by policy and execution
 	// integrations; recovery preserves them like every other terminal cause.
 	SettledErrRogueLoopDetected       SettledErrorCode = "rogue_loop_detected"

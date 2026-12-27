@@ -317,6 +317,7 @@ func (s *Store) ReleaseSubmission(ctx context.Context, release harness.Submissio
 	sub.LeaseExpiresAt = time.Time{}
 	if release.LastError != "" {
 		sub.LastError = release.LastError
+		sub.LastErrorCode = release.LastErrorCode
 	}
 	s.subs[sub.ID] = sub
 	return nil

@@ -66,11 +66,14 @@ type LeaseRenewal struct {
 // attempt giving the submission back to the queue, and optionally the run
 // error that caused it. A non-empty LastError overwrites the submission's
 // stored last error; empty preserves it (a shutdown or lease-reclaim release
-// is not a model failure and must not erase the real one).
+// is not a model failure and must not erase the real one). LastErrorCode
+// travels with LastError: a non-empty LastError replaces both, so the stored
+// code always describes the stored error.
 type SubmissionRelease struct {
-	SubmissionID string
-	AttemptID    string
-	LastError    string
+	SubmissionID  string
+	AttemptID     string
+	LastError     string
+	LastErrorCode SettledErrorCode
 }
 
 // SubmissionWait carries the parameters of a wait CAS: the submission to move
@@ -123,7 +126,8 @@ type SubmissionStore interface {
 	// before now.
 	ListExpiredLeases(ctx context.Context, now time.Time) ([]Submission, error)
 	// ReleaseSubmission moves the submission running→queued so a fresh
-	// attempt can claim it, recording release.LastError when non-empty (see
+	// attempt can claim it, recording release.LastError and
+	// release.LastErrorCode when LastError is non-empty (see
 	// SubmissionRelease). It returns ErrClaimLost when the submission is
 	// not running or is owned by a different attempt.
 	ReleaseSubmission(ctx context.Context, release SubmissionRelease) error

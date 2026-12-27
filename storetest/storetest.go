@@ -362,9 +362,10 @@ func testReleaseSubmission(t *testing.T, s harness.Store) {
 	}
 
 	if err := s.ReleaseSubmission(ctx, harness.SubmissionRelease{
-		SubmissionID: sub.ID,
-		AttemptID:    sub.AttemptID,
-		LastError:    "model exploded",
+		SubmissionID:  sub.ID,
+		AttemptID:     sub.AttemptID,
+		LastError:     "model exploded",
+		LastErrorCode: harness.SettledErrModelUnreachable,
 	}); err != nil {
 		t.Fatalf("ReleaseSubmission: %v", err)
 	}
@@ -387,6 +388,9 @@ func testReleaseSubmission(t *testing.T, s harness.Store) {
 	if reclaimed.LastError != "model exploded" {
 		t.Fatalf("reclaimed LastError = %q, want it preserved across the re-claim", reclaimed.LastError)
 	}
+	if reclaimed.LastErrorCode != harness.SettledErrModelUnreachable {
+		t.Fatalf("reclaimed LastErrorCode = %q, want %q preserved across the re-claim", reclaimed.LastErrorCode, harness.SettledErrModelUnreachable)
+	}
 
 	// An error-less release (shutdown, lease reclaim) preserves the stored
 	// last error instead of erasing it.
@@ -399,6 +403,27 @@ func testReleaseSubmission(t *testing.T, s harness.Store) {
 	}
 	if got.LastError != "model exploded" {
 		t.Fatalf("LastError after empty release = %q, want %q preserved", got.LastError, "model exploded")
+	}
+	if got.LastErrorCode != harness.SettledErrModelUnreachable {
+		t.Fatalf("LastErrorCode after empty release = %q, want %q preserved", got.LastErrorCode, harness.SettledErrModelUnreachable)
+	}
+
+	// A later error without a code replaces both: the code describes the
+	// stored last error, never an earlier one.
+	reclaimed = claim(t, s, got)
+	if err := s.ReleaseSubmission(ctx, harness.SubmissionRelease{
+		SubmissionID: sub.ID,
+		AttemptID:    reclaimed.AttemptID,
+		LastError:    "model hiccuped",
+	}); err != nil {
+		t.Fatalf("ReleaseSubmission (uncoded error): %v", err)
+	}
+	got, err = s.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("GetSubmission: %v", err)
+	}
+	if got.LastError != "model hiccuped" || got.LastErrorCode != "" {
+		t.Fatalf("after uncoded release = (LastError %q, LastErrorCode %q), want (%q, empty)", got.LastError, got.LastErrorCode, "model hiccuped")
 	}
 }
 

@@ -84,3 +84,5 @@ _Avoid:_ event sink, run observer (Temporal-workspace terms).
 ## Recovery
 
 **Turn recovery** — the in-attempt ladder: context overflow → compact + retry; transient model error → budgeted backoff (budget recomputed from record history); cooperative halt between turns. Harness-owned — agent-core has no in-loop auto-compaction.
+
+**Model failure cause** — why the model provider did not answer, when the provider adapter can tell (`llm.CauseOf`), carried on the settled record as its own `errorCode`: `model_key_rejected` (key or credentials refused) and `model_not_found` (no such model or endpoint) settle on the first attempt; `model_unreachable` (no answer at all: DNS, connect, TLS, timeout) is retried like any transient error and replaces `attempt_budget_exhausted` when the last attempt failed that way. Everything else keeps `run_failed` / `attempt_budget_exhausted`, including a 403 that is not in the provider's own error format (a proxy or gateway answering in its place).
