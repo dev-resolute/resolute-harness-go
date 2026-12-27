@@ -48,8 +48,12 @@ type Submission struct {
 	// LastError is the most recent run error recorded when an attempt was
 	// released for retry, or the first reason a running submission was flagged
 	// for cancellation. It survives re-claims for terminal error reporting.
-	LastError string    `json:"lastError,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	LastError string `json:"lastError,omitempty"`
+	// LastErrorCode classifies LastError when the released attempt knew the
+	// cause of its failure; empty otherwise. An exhausted attempt budget
+	// settles with it in place of SettledErrAttemptBudget.
+	LastErrorCode SettledErrorCode `json:"lastErrorCode,omitempty"`
+	CreatedAt     time.Time        `json:"createdAt"`
 	// ParentSubmissionID/ParentCallID link a child submission to the task
 	// call that spawned it (HARNESS-15); empty for root dispatches.
 	ParentSubmissionID string `json:"parentSubmissionId,omitempty"`

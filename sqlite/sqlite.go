@@ -23,7 +23,7 @@ import (
 // schemaVersion is stamped into PRAGMA user_version on initialization and
 // checked on every open. Opening a database from a newer build fails with
 // harness.ErrUnsupportedSchema instead of corrupting it.
-const schemaVersion = 4
+const schemaVersion = 5
 
 const schema = `
 CREATE TABLE IF NOT EXISTS conversations (
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS submissions (
 	owner_id         TEXT NOT NULL DEFAULT '',
 	lease_expires_ns INTEGER NOT NULL DEFAULT 0,
 	last_error       TEXT NOT NULL DEFAULT '',
+	last_error_code  TEXT NOT NULL DEFAULT '',
 	parent_submission_id TEXT NOT NULL DEFAULT '',
 	parent_call_id   TEXT NOT NULL DEFAULT '',
 	depth            INTEGER NOT NULL DEFAULT 0,
@@ -126,8 +127,8 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("stamp schema version in %s: %w", path, err)
 		}
-	case 1, 2, 3:
-		if err := migrateToV4(db, path, version); err != nil {
+	case 1, 2, 3, 4:
+		if err := migrateToV5(db, path, version); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -141,9 +142,9 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// migrateToV4 upgrades older databases to the current schema inside one
+// migrateToV5 upgrades older databases to the current schema inside one
 // transaction, preserving the existing sequential migration chain.
-func migrateToV4(db *sql.DB, path string, from int) error {
+func migrateToV5(db *sql.DB, path string, from int) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin schema migration in %s: %w", path, err)
@@ -172,8 +173,14 @@ func migrateToV4(db *sql.DB, path string, from int) error {
 			}
 		}
 	}
-	if _, err := tx.Exec("ALTER TABLE submissions ADD COLUMN execution_budget_json BLOB NOT NULL DEFAULT '{}'"); err != nil {
-		return fmt.Errorf("migrate schema v3->v4 in %s: %w", path, err)
+	if from <= 3 {
+		if _, err := tx.Exec("ALTER TABLE submissions ADD COLUMN execution_budget_json BLOB NOT NULL DEFAULT '{}'"); err != nil {
+			return fmt.Errorf("migrate schema v3->v4 in %s: %w", path, err)
+		}
+	}
+	// v4 -> v5: submissions gained last_error_code.
+	if _, err := tx.Exec("ALTER TABLE submissions ADD COLUMN last_error_code TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate schema v4->v5 in %s: %w", path, err)
 	}
 	// user_version participates in the transaction (unlike journal_mode),
 	// so the stamp commits or rolls back with the ALTERs.
@@ -338,7 +345,7 @@ func (s *Store) AdmitSubmission(ctx context.Context, sub harness.Submission) (ha
 
 const submissionColumns = `id, agent, instance, session, conversation_id, status,
 	input_json, execution_budget_json, attempt_count, attempt_id, owner_id, lease_expires_ns, last_error, created_at,
-	parent_submission_id, parent_call_id, depth, pending_resume, wait_until_ns, cancel_requested`
+	parent_submission_id, parent_call_id, depth, pending_resume, wait_until_ns, cancel_requested, last_error_code`
 
 func scanSubmission(row interface{ Scan(...any) error }) (harness.Submission, error) {
 	var sub harness.Submission
@@ -349,7 +356,7 @@ func scanSubmission(row interface{ Scan(...any) error }) (harness.Submission, er
 		&sub.ConversationID, &sub.Status, &inputJSON, &budgetJSON, &sub.AttemptCount, &sub.AttemptID,
 		&sub.OwnerID, &leaseNS, &sub.LastError, &createdAt,
 		&sub.ParentSubmissionID, &sub.ParentCallID, &sub.Depth, &sub.PendingResume,
-		&waitUntilNS, &sub.CancelRequested)
+		&waitUntilNS, &sub.CancelRequested, &sub.LastErrorCode)
 	if err != nil {
 		return harness.Submission{}, err
 	}
@@ -573,9 +580,10 @@ func (s *Store) ListExpiredLeases(ctx context.Context, now time.Time) ([]harness
 func (s *Store) ReleaseSubmission(ctx context.Context, release harness.SubmissionRelease) error {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE submissions SET status = 'queued', attempt_id = '', owner_id = '', lease_expires_ns = 0,
+			last_error_code = CASE WHEN ? = '' THEN last_error_code ELSE ? END,
 			last_error = CASE WHEN ? = '' THEN last_error ELSE ? END
 		WHERE id = ? AND status = 'running' AND attempt_id = ?`,
-		release.LastError, release.LastError, release.SubmissionID, release.AttemptID)
+		release.LastError, release.LastErrorCode, release.LastError, release.LastError, release.SubmissionID, release.AttemptID)
 	if err != nil {
 		return fmt.Errorf("release %s: %w", release.SubmissionID, err)
 	}

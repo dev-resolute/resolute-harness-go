@@ -62,11 +62,25 @@ const waitExpiredMessage = "task wait expired"
 const overflowCompactRetries = 2
 
 // transientRunError marks a model error worth a budgeted backoff retry (a
-// fresh attempt) instead of terminal failure.
-type transientRunError struct{ err error }
+// fresh attempt) instead of terminal failure. code, when set, is what an
+// exhausted attempt budget settles as if this was the last attempt's error.
+type transientRunError struct {
+	err  error
+	code SettledErrorCode
+}
 
 func (e *transientRunError) Error() string { return "transient model error: " + e.err.Error() }
 func (e *transientRunError) Unwrap() error { return e.err }
+
+// modelRefusedError marks a model error whose cause is known and that no
+// retry can fix; it settles at once with code.
+type modelRefusedError struct {
+	err  error
+	code SettledErrorCode
+}
+
+func (e *modelRefusedError) Error() string { return e.err.Error() }
+func (e *modelRefusedError) Unwrap() error { return e.err }
 
 type budgetError struct {
 	code     SettledErrorCode
@@ -669,10 +683,14 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		if sub.LastError != "" {
 			budgetErr += "; last error: " + sub.LastError
 		}
+		code := SettledErrAttemptBudget
+		if sub.LastErrorCode != "" {
+			code = sub.LastErrorCode
+		}
 		c.settleAndNotify(ctx, sub, SettledPayload{
 			Status:    SettledFailed,
 			Error:     budgetErr,
-			ErrorCode: SettledErrAttemptBudget,
+			ErrorCode: code,
 		}, logger)
 		return
 	}
@@ -742,6 +760,7 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 
 	var invalid *resultInvalidError
 	var transient *transientRunError
+	var refused *modelRefusedError
 	var budgetErr *budgetError
 	switch {
 	case errors.Is(context.Cause(runCtx), errLeaseLost):
@@ -805,12 +824,18 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := c.rt.store.ReleaseSubmission(releaseCtx, SubmissionRelease{
-			SubmissionID: sub.ID,
-			AttemptID:    sub.AttemptID,
-			LastError:    runErr.Error(),
+			SubmissionID:  sub.ID,
+			AttemptID:     sub.AttemptID,
+			LastError:     runErr.Error(),
+			LastErrorCode: transient.code,
 		}); err != nil && !errors.Is(err, ErrClaimLost) {
 			logger.Error("release after transient failure", "error", err)
 		}
+	case errors.As(runErr, &refused):
+		logger.Error("model refused the request", "error", runErr, "code", refused.code)
+		c.settleAndNotify(ctx, sub, SettledPayload{
+			Status: SettledFailed, Error: runErr.Error(), ErrorCode: refused.code,
+		}, logger)
 	case errors.As(runErr, &invalid):
 		c.settleAndNotify(ctx, sub, SettledPayload{
 			Status: SettledFailed, Error: invalid.Error(), ErrorCode: SettledErrResultInvalid,
@@ -1507,7 +1532,8 @@ func (r *submissionRun) drive(ctx context.Context) error {
 }
 
 // runRecovered is the turn-recovery ladder around one prompt or resume:
-// context overflow compacts and retries under a small budget; other stream
+// context overflow compacts and retries under a small budget; a rejected key
+// or unknown model (llm.CauseOf) is terminal under its own code; other stream
 // errors are classified fatal (llm.ErrProviderFatal) or transient (budgeted
 // backoff via a fresh attempt).
 func (r *submissionRun) runRecovered(ctx context.Context, agent *pi.Agent, promptFn func(context.Context, *pi.Agent) error) error {
@@ -1557,8 +1583,17 @@ func (r *submissionRun) runRecovered(ctx context.Context, agent *pi.Agent, promp
 			r.rt.notifyAppend()
 			continue
 		}
+		switch llm.CauseOf(err) {
+		case llm.CauseKeyRejected:
+			return &modelRefusedError{err: err, code: SettledErrModelKeyRejected}
+		case llm.CauseModelNotFound:
+			return &modelRefusedError{err: err, code: SettledErrModelNotFound}
+		}
 		if errors.Is(err, llm.ErrProviderFatal) {
 			return err
+		}
+		if llm.CauseOf(err) == llm.CauseUnreachable {
+			return &transientRunError{err: err, code: SettledErrModelUnreachable}
 		}
 		return &transientRunError{err: err}
 	}

@@ -162,7 +162,7 @@ func TestMigrationV1ToCurrent(t *testing.T) {
 		}
 	})
 
-	// user_version is stamped 4 and every migrated column exists.
+	// user_version is stamped 5 and every migrated column exists.
 	check, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("sql.Open (check): %v", err)
@@ -172,8 +172,8 @@ func TestMigrationV1ToCurrent(t *testing.T) {
 	if err := check.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("user_version = %d, want 5", version)
 	}
 	rows, err := check.Query("PRAGMA table_info(submissions)")
 	if err != nil {
@@ -197,6 +197,7 @@ func TestMigrationV1ToCurrent(t *testing.T) {
 		"last_error",
 		"parent_submission_id", "parent_call_id", "depth",
 		"pending_resume", "wait_until_ns", "cancel_requested", "execution_budget_json",
+		"last_error_code",
 	} {
 		if !columns[col] {
 			t.Fatalf("submissions missing migrated column %q (have %v)", col, columns)
@@ -261,7 +262,7 @@ func TestMigrationV2ToCurrent(t *testing.T) {
 		}
 	})
 
-	// user_version is stamped 4 and all migrated columns exist.
+	// user_version is stamped 5 and all migrated columns exist.
 	check, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("sql.Open (check): %v", err)
@@ -271,8 +272,8 @@ func TestMigrationV2ToCurrent(t *testing.T) {
 	if err := check.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("user_version = %d, want 5", version)
 	}
 	rows, err := check.Query("PRAGMA table_info(submissions)")
 	if err != nil {
@@ -295,6 +296,7 @@ func TestMigrationV2ToCurrent(t *testing.T) {
 	for _, col := range []string{
 		"parent_submission_id", "parent_call_id", "depth",
 		"pending_resume", "wait_until_ns", "cancel_requested", "execution_budget_json",
+		"last_error_code",
 	} {
 		if !columns[col] {
 			t.Fatalf("submissions missing migrated column %q (have %v)", col, columns)
@@ -317,5 +319,55 @@ func TestMigrationV2ToCurrent(t *testing.T) {
 	}
 	if got.Input.Kind != harness.InboundUser || got.Input.Body != "legacy input" {
 		t.Fatalf("migrated row input = %+v, want legacy user message", got.Input)
+	}
+}
+
+// A v4 database, the schema before last_error_code, opens under the current
+// build and gains the column.
+func TestMigrationV4ToCurrent(t *testing.T) {
+	// given a database at schema version 4
+	path := filepath.Join(t.TempDir(), "v4.db")
+	fresh, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("Open (fresh): %v", err)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("Close (fresh): %v", err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := raw.Exec("ALTER TABLE submissions DROP COLUMN last_error_code; PRAGMA user_version = 4"); err != nil {
+		t.Fatalf("downgrade to v4: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("Close (raw): %v", err)
+	}
+
+	// when the current build opens it
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("Open (v4): %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// then it is stamped 5 and has the new column
+	check, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open (check): %v", err)
+	}
+	defer check.Close()
+	var version int
+	if err := check.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 5 {
+		t.Errorf("user_version = %d, want 5", version)
+	}
+	if _, err := check.Exec("SELECT last_error_code FROM submissions"); err != nil {
+		t.Errorf("submissions.last_error_code missing after migration: %v", err)
 	}
 }

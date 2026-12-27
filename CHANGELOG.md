@@ -1,5 +1,42 @@
 # Changelog
 
+## [Unreleased]
+
+> Needs the llm-go release that adds `llm.CauseOf`; the dependency is not
+> bumped yet.
+
+### Added
+
+- **Settled error codes that name the model failure.** `model_key_rejected`
+  (the provider refused the key or credentials) and `model_not_found` (no such
+  model or endpoint) settle on the first attempt. `model_unreachable` (the
+  provider's address did not resolve, refused the connection or timed out) is
+  still retried, and replaces `attempt_budget_exhausted` when the last
+  attempt failed that way. The settled `error` text keeps the provider's own
+  answer.
+- **`Submission.LastErrorCode` and `SubmissionRelease.LastErrorCode`.** The
+  code travels with the durable last error, so the cause survives re-claims
+  and restarts. The store conformance suite checks it.
+
+### Changed
+
+- **A wrong key or model name on an OpenAI-compatible provider no longer
+  burns the attempt budget.** With the llm-go change, 401, 403 and 404 are
+  fatal there: such a run settled as `attempt_budget_exhausted` after every
+  attempt and now settles on the first, as `model_key_rejected`,
+  `model_not_found`, or `run_failed` for a 403 that is not in the provider's
+  own error format.
+- **Some `run_failed` settlements have a more specific code.** Gemini's
+  rejected-key and unknown-model failures were `run_failed` and are now
+  `model_key_rejected` / `model_not_found`. Callers that branch on
+  `run_failed` for these need the new codes.
+- **SQLite schema version 5.** `submissions` gains `last_error_code`; older
+  databases migrate on open. A database opened by this build can no longer be
+  opened by an older one.
+- **Custom `Store` implementations must persist `LastErrorCode`** with
+  `LastError` on release. One that does not still works, but exhausted
+  budgets keep settling as `attempt_budget_exhausted`.
+
 ## [0.7.1] - 2026-12-24
 
 ### Fixed
