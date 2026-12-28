@@ -454,7 +454,11 @@ func (s *Store) ClaimSubmission(ctx context.Context, claim harness.SubmissionCla
 	// carries it so the drive branches Resume vs Prompt on it; the stored
 	// row clears it (see the memory store for the rationale).
 	var pendingResume bool
-	if err := s.db.QueryRowContext(ctx, `SELECT pending_resume FROM submissions WHERE id = ?`, claim.SubmissionID).Scan(&pendingResume); err != nil {
+	err := s.db.QueryRowContext(ctx, `SELECT pending_resume FROM submissions WHERE id = ?`, claim.SubmissionID).Scan(&pendingResume)
+	if errors.Is(err, sql.ErrNoRows) {
+		return harness.Submission{}, harness.ErrSubmissionNotFound
+	}
+	if err != nil {
 		return harness.Submission{}, fmt.Errorf("read pending resume for claim %s: %w", claim.SubmissionID, err)
 	}
 	// A resume claim (pending_resume set) does not increment attempt_count:
@@ -496,13 +500,16 @@ func casApplied(res sql.Result, exists error) error {
 	return harness.ErrClaimLost
 }
 
-// submissionExists returns nil when the submission exists, or
-// ErrSubmissionNotFound.
+// submissionExists returns nil when the submission exists,
+// ErrSubmissionNotFound when it does not, or the error of a failed check.
 func (s *Store) submissionExists(ctx context.Context, id string) error {
 	var one int
 	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM submissions WHERE id = ?`, id).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return harness.ErrSubmissionNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check submission %s exists: %w", id, err)
 	}
 	return nil
 }

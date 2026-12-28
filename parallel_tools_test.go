@@ -3,6 +3,7 @@ package harness_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -119,9 +120,19 @@ func TestParallelToolBatchCorrelation(t *testing.T) {
 	if len(calls) != 2 || len(outcomes) != 2 {
 		t.Fatalf("calls = %d, outcomes = %d, want 2 and 2", len(calls), len(outcomes))
 	}
-	for id := range calls {
-		if _, ok := outcomes[id]; !ok {
+	for id, args := range calls {
+		outcome, ok := outcomes[id]
+		if !ok {
 			t.Fatalf("call id %s has no correlated tool_outcome", id)
+		}
+		var in struct {
+			City string `json:"city"`
+		}
+		if err := json.Unmarshal([]byte(args), &in); err != nil {
+			t.Fatalf("decode args of %s: %v", id, err)
+		}
+		if !strings.Contains(outcome, in.City) {
+			t.Fatalf("outcome of %s = %q, want the result for %s (outcomes swapped between calls)", id, outcome, in.City)
 		}
 	}
 }

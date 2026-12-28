@@ -207,7 +207,7 @@ func (*localProvider) Stream(ctx context.Context, req llm.LLMRequest) llm.EventS
 			if err := emit(llm.ToolCallStartEvent{CallID: tc.CallID, ToolName: tc.ToolName, Args: tc.Args}); err != nil {
 				return nil, err
 			}
-			if err := emit(llm.ToolCallEndEvent{CallID: tc.CallID}); err != nil {
+			if err := emit(llm.ToolCallEndEvent{CallID: tc.CallID, ToolName: tc.ToolName, Args: tc.Args}); err != nil {
 				return nil, err
 			}
 			if err := emit(llm.MessageEndEvent{}); err != nil {

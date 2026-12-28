@@ -838,6 +838,14 @@ func TestWaitExpiry(t *testing.T) {
 	if n := len(childProv.requests()); n != 0 {
 		t.Errorf("child provider calls = %d, want 0 (cancelled before it ever ran)", n)
 	}
+	// The cancelled child gets its settled record, or Wait on it never returns.
+	childSettled, err := rt.Wait(wctx, child.ID)
+	if err != nil {
+		t.Fatalf("Wait(child): %v", err)
+	}
+	if childSettled.Status != harness.SettledFailed || childSettled.ErrorCode != harness.SettledErrCancelled {
+		t.Errorf("child settled = %+v, want failed with %s", childSettled, harness.SettledErrCancelled)
+	}
 
 	outcomes := waitScanOutcomes(t, rt, pConv.ID)
 	outcome, ok := outcomes["call-1"]

@@ -352,3 +352,18 @@ func hasEventKind(events []sseEvent, kind harness.RecordKind) bool {
 	}
 	return false
 }
+
+func TestHTTPDispatchRefusesAnOversizedBody(t *testing.T) {
+	t.Parallel()
+	provider := mock.New("mock")
+	rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+	server := httptest.NewServer(rt.Handler())
+	t.Cleanup(server.Close)
+
+	body := `{"kind":"user","body":"` + strings.Repeat("a", 9<<20) + `"}`
+	postDispatch(t, server, "/agents/support/acme", body, http.StatusBadRequest, nil)
+
+	if provider.Called() != 0 {
+		t.Fatalf("provider calls = %d, want 0 (nothing admitted)", provider.Called())
+	}
+}

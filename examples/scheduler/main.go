@@ -210,8 +210,9 @@ func (*digestProvider) Stream(ctx context.Context, req llm.LLMRequest) llm.Event
 			if !ok {
 				continue
 			}
-			if _, after, found := strings.Cut(tc.Text, "window starting "); found {
-				window = strings.Trim(strings.Fields(after)[0], `".,\`)
+			_, after, _ := strings.Cut(tc.Text, "window starting ")
+			if fields := strings.Fields(after); len(fields) > 0 {
+				window = strings.Trim(fields[0], `".,\`)
 			}
 		}
 		text := fmt.Sprintf("Digest for %s: all queues drained, no incidents; next check in one window.", window)

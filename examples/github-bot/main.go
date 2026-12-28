@@ -21,13 +21,19 @@
 //	#   re-run it with a different comment body
 //
 //	# watch the triage conversation live (instance is derived from repo+issue):
-//	curl -N localhost:8487/agents/triager/acme-website-42
+//	curl -N localhost:8487/agents/triager/acme_website-42
 //
 // Environment (all optional):
 //
 //	GITHUB_WEBHOOK_SECRET  verify X-Hub-Signature-256 over the exact request
-//	                       bytes; without it, ingress is unverified demo mode
+//	                       bytes; without it, ingress is unverified demo mode.
+//	                       Required with GITHUB_TOKEN: unverified ingress
+//	                       would let anyone post with the token
 //	GITHUB_TOKEN           post replies to the real GitHub API instead of the log
+//	GITHUB_BOT_LOGIN       the account GITHUB_TOKEN posts as; its comments are
+//	                       ignored. Required with GITHUB_TOKEN: each reply
+//	                       comes back as a new webhook, and answering it
+//	                       would loop without end
 //	GEMINI_API_KEY, MODEL  use Gemini instead of the keyless local provider
 //
 // Design notes, mirroring flue's github-channel example: the handler
@@ -51,6 +57,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -84,6 +91,14 @@ func run() error {
 	}
 	defer store.Close()
 
+	botLogin := os.Getenv("GITHUB_BOT_LOGIN")
+	if os.Getenv("GITHUB_TOKEN") != "" && botLogin == "" {
+		return errors.New("GITHUB_BOT_LOGIN is required with GITHUB_TOKEN, or the bot would answer its own replies")
+	}
+	if os.Getenv("GITHUB_TOKEN") != "" && os.Getenv("GITHUB_WEBHOOK_SECRET") == "" {
+		return errors.New("GITHUB_WEBHOOK_SECRET is required with GITHUB_TOKEN, or anyone could make the bot post")
+	}
+
 	issues := &issueRegistry{}
 	rt, err := harness.NewRuntime(harness.Config{
 		Agents: map[string]harness.AgentDefinition{
@@ -105,10 +120,11 @@ func run() error {
 
 	mux := http.NewServeMux()
 	mux.Handle("POST /webhooks/github", &webhookHandler{
-		rt:     rt,
-		issues: issues,
-		secret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
-		logger: logger,
+		rt:       rt,
+		issues:   issues,
+		secret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		botLogin: botLogin,
+		logger:   logger,
 	})
 	mux.Handle("/", rt.Handler())
 
@@ -154,10 +170,16 @@ func (r *issueRegistry) get(id harness.InstanceID) (issueRef, bool) {
 // instanceFor derives the canonical instance id for an issue: one instance
 // (and thus one durable conversation) per repo+issue, like flue's
 // github-channel. The same payload always lands in the same conversation.
+// The owner separator is "_", which no owner name contains, so two repos
+// never share an instance ("a-b/c" and "a/b-c" both held "a-b-c" with "-").
 func instanceFor(ref issueRef) harness.InstanceID {
-	repo := strings.ReplaceAll(ref.FullName, "/", "-")
+	repo := strings.Replace(ref.FullName, "/", "_", 1)
 	return harness.InstanceID(fmt.Sprintf("%s-%d", repo, ref.Number))
 }
+
+// repoFullName is GitHub's owner/repo shape. Checking it keeps the instance
+// mapping one-to-one and the name safe to place in the API URL.
+var repoFullName = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
 
 // issueCommentEvent is the subset of GitHub's issue_comment payload the bot
 // consumes.
@@ -183,7 +205,10 @@ type webhookHandler struct {
 	rt     *harness.Runtime
 	issues *issueRegistry
 	secret string
-	logger *slog.Logger
+	// botLogin is the account the bot posts as; its own comments are not
+	// dispatched.
+	botLogin string
+	logger   *slog.Logger
 }
 
 func (h *webhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -212,8 +237,13 @@ func (h *webhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if ev.Repository.FullName == "" || ev.Issue.Number == 0 || ev.Comment.Body == "" {
+	if !repoFullName.MatchString(ev.Repository.FullName) || ev.Issue.Number <= 0 || ev.Comment.Body == "" {
 		http.Error(w, "payload missing repository, issue, or comment", http.StatusBadRequest)
+		return
+	}
+
+	if h.botLogin != "" && strings.EqualFold(ev.Comment.User.Login, h.botLogin) {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -389,7 +419,7 @@ func (*triageProvider) Stream(ctx context.Context, req llm.LLMRequest) llm.Event
 		if err := emit(llm.ToolCallStartEvent{CallID: tc.CallID, ToolName: tc.ToolName, Args: tc.Args}); err != nil {
 			return nil, err
 		}
-		if err := emit(llm.ToolCallEndEvent{CallID: tc.CallID}); err != nil {
+		if err := emit(llm.ToolCallEndEvent{CallID: tc.CallID, ToolName: tc.ToolName, Args: tc.Args}); err != nil {
 			return nil, err
 		}
 		if err := emit(llm.MessageEndEvent{}); err != nil {

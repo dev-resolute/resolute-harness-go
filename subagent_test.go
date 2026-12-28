@@ -918,18 +918,8 @@ func TestTaskToolSanitizesCallIDCollisions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Records(parent): %v", err)
 	}
-	// Duplicate same-ID task_spawned rows are the documented wake-repair/consumer race outcome on the memory store (no UNIQUE constraint); dedupe by record ID and assert the design's semantic: exactly one distinct CallID per spawn.
-	seen := map[string]bool{}
-	uniq := make([]harness.Record, 0, len(recs))
-	for _, rec := range recs {
-		if seen[rec.ID] {
-			continue
-		}
-		seen[rec.ID] = true
-		uniq = append(uniq, rec)
-	}
 	spawned := map[string]string{}
-	for _, rec := range uniq {
+	for _, rec := range recs {
 		if rec.Kind != harness.KindTaskSpawned {
 			continue
 		}
@@ -947,7 +937,7 @@ func TestTaskToolSanitizesCallIDCollisions(t *testing.T) {
 			t.Errorf("task_spawned for raw callID %q names child %q, want %q", raw, spawned[raw], want)
 		}
 	}
-	assertCallSpawnAdjacency(t, uniq)
+	assertCallSpawnAdjacency(t, recs)
 
 	// Release the gated child: the first settle does not requeue (a sibling
 	// is still in flight); the second does, and the parent settles.

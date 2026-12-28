@@ -36,6 +36,42 @@
 - **Custom `Store` implementations must persist `LastErrorCode`** with
   `LastError` on release. One that does not still works, but exhausted
   budgets keep settling as `attempt_budget_exhausted`.
+- **A result schema that does not compile is refused at dispatch**
+  (`ErrInvalidDispatch`) instead of after the run.
+- **The HTTP transport refuses request bodies over 8 MiB.**
+- **`AppendRecords` rejects a record ID that was already appended**, on the
+  memory store too. Custom `Store` implementations should do the same; the
+  conformance suite checks it.
+- **Examples.** The keyless providers put the tool name and arguments on the
+  tool-call end event, so their tools run. `github-bot` ignores its own
+  comments (`GITHUB_BOT_LOGIN`), requires `GITHUB_BOT_LOGIN` and
+  `GITHUB_WEBHOOK_SECRET` when `GITHUB_TOKEN` is set, checks the repository
+  name, and names instances `owner_repo-42` so two repositories never share
+  one.
+
+### Fixed
+
+- **A submission for an agent that is no longer registered settles failed**
+  (`run_failed`, `unknown agent`) instead of crashing the process on every
+  restart.
+- **A settlement that fails after its reservation is retried** by the running
+  process with the run's real outcome, instead of staying `terminalizing`
+  until the next restart.
+- **Children cancelled by an expired wait get their settled record**, so
+  `Wait` on them returns. Startup repairs any cancelled row that lost its
+  record, not only operator cancels, and no longer announces an
+  already-recorded cancellation again.
+- **One spawned call gets one `tool_outcome`.** The settlement wake and wait
+  expiry no longer race inside one process.
+- **Cancelling a queued submission no longer closes another submission's
+  live turn.**
+- **A transient provider error on a result-correction turn is retried** like
+  the first prompt.
+- **An interceptor's own error after the model call is the turn's outcome**,
+  and calling `next` twice returns an error instead of panicking.
+- **SQLite: a failed existence check returns its error** instead of
+  `ErrClaimLost`, and claiming an unknown submission returns
+  `ErrSubmissionNotFound`, as the memory store does.
 
 ## [0.7.1] - 2026-12-24
 

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ type Store struct {
 
 	convByKey map[string]harness.Conversation
 	records   map[string][]harness.Record // conversation id → log
+	recordIDs map[string]bool             // every appended record id
 
 	subs     map[string]harness.Submission
 	subOrder []string                     // admission order of submission ids
@@ -37,6 +39,7 @@ func New() *Store {
 	return &Store{
 		convByKey:   make(map[string]harness.Conversation),
 		records:     make(map[string][]harness.Record),
+		recordIDs:   make(map[string]bool),
 		subs:        make(map[string]harness.Submission),
 		attempts:    make(map[string][]harness.Attempt),
 		attachments: make(map[string]harness.Attachment),
@@ -73,6 +76,16 @@ func (s *Store) GetConversation(ctx context.Context, key harness.SessionKey) (ha
 func (s *Store) AppendRecords(ctx context.Context, conversationID string, recs []harness.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	batch := make(map[string]bool, len(recs))
+	for _, rec := range recs {
+		if s.recordIDs[rec.ID] || batch[rec.ID] {
+			return fmt.Errorf("append record %s: record id already appended", rec.ID)
+		}
+		batch[rec.ID] = true
+	}
+	for id := range batch {
+		s.recordIDs[id] = true
+	}
 	s.records[conversationID] = append(s.records[conversationID], recs...)
 	return nil
 }
