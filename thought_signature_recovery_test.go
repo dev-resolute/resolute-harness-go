@@ -175,23 +175,7 @@ func TestCrashMidTurnRecoveryReplaysThoughtSignature(t *testing.T) {
 		Args:             json.RawMessage(`{"city":"Berlin"}`),
 		ThoughtSignature: sig,
 	})
-	toolOutcomeRec := harness.Record{
-		RecordEnvelope: harness.RecordEnvelope{
-			ID:             "01A0SEEDREC000000000000003",
-			Kind:           harness.KindToolOutcome,
-			ConversationID: conv.ID,
-			Session:        "default",
-			SubmissionID:   sub.ID,
-			AttemptID:      claimed.AttemptID,
-			Time:           time.Now(),
-		},
-	}
-	toolOutcomeRec.Payload, _ = json.Marshal(harness.ToolOutcomePayload{
-		CallID:   "call_dead",
-		ToolName: "get_weather",
-		Content:  "sunny, 21C",
-	})
-	if err := store.AppendRecords(ctx, conv.ID, []harness.Record{inputRec, toolCallRec, toolOutcomeRec}); err != nil {
+	if err := store.AppendRecords(ctx, conv.ID, []harness.Record{inputRec, toolCallRec}); err != nil {
 		t.Fatalf("AppendRecords: %v", err)
 	}
 

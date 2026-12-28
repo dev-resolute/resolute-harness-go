@@ -349,11 +349,8 @@ func spawnRecordExists(ctx context.Context, store Store, conversationID, callID 
 // The consumer path can race a wake-side repair in process (the parent's
 // event-consumer goroutine against the child's settle→wake goroutine — no
 // single-process serialization covers the window): both paths name the
-// same record ID. On sqlite the loser's append is a UNIQUE error —
-// re-checked and logged below, never fatal. On memory AppendRecords never
-// errors, so a true race lands a duplicate same-ID record silently; that
-// is benign because every reader dedupes spawn records by CallID
-// (spawnRecordExists, pendingSpawnedCalls), keeping reducers safe.
+// same record ID. The store rejects the loser's append as a duplicate
+// record ID — re-checked and logged below, never fatal.
 // A missing ParentRef (partial-honor or crash window — the
 // childSpawnRecordID disclosure) leaves the record ID unrecoverable: warn
 // and skip; parking still gates on children-existence, and the wake still

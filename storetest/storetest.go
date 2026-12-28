@@ -44,6 +44,7 @@ func Run(t *testing.T, factory Factory) {
 		{"CancelSubmissionTransitions", testCancelSubmissionTransitions},
 		{"ConversationEnsureAndGet", testConversationEnsureAndGet},
 		{"RecordAppendAndReadFromOffset", testRecordAppendAndReadFromOffset},
+		{"RecordAppendRejectsDuplicateID", testRecordAppendRejectsDuplicateID},
 		{"AttachmentPutGet", testAttachmentPutGet},
 	}
 	for _, tt := range tests {
@@ -268,6 +269,16 @@ func testClaimCAS(t *testing.T, s harness.Store) {
 	})
 	if !errors.Is(err, harness.ErrClaimLost) {
 		t.Fatalf("double claim error = %v, want ErrClaimLost", err)
+	}
+
+	_, err = s.ClaimSubmission(ctx, harness.SubmissionClaim{
+		SubmissionID:   nextID("missing"),
+		AttemptID:      nextID("att"),
+		OwnerID:        "owner-1",
+		LeaseExpiresAt: time.Now().Add(time.Minute),
+	})
+	if !errors.Is(err, harness.ErrSubmissionNotFound) {
+		t.Fatalf("claim of unknown submission error = %v, want ErrSubmissionNotFound", err)
 	}
 }
 
@@ -920,6 +931,28 @@ func testRecordAppendAndReadFromOffset(t *testing.T, s harness.Store) {
 	}
 	if len(empty) != 0 {
 		t.Fatalf("unknown conversation returned %d records, want 0", len(empty))
+	}
+}
+
+func testRecordAppendRejectsDuplicateID(t *testing.T, s harness.Store) {
+	ctx := ctxT(t)
+	convID := nextID("conv")
+	first := harness.Record{RecordEnvelope: harness.RecordEnvelope{ID: nextID("rec"), Kind: harness.KindUserMessage, ConversationID: convID, Time: time.Now()}}
+	if err := s.AppendRecords(ctx, convID, []harness.Record{first}); err != nil {
+		t.Fatalf("AppendRecords(first): %v", err)
+	}
+	fresh := harness.Record{RecordEnvelope: harness.RecordEnvelope{ID: nextID("rec"), Kind: harness.KindUserMessage, ConversationID: convID, Time: time.Now()}}
+
+	if err := s.AppendRecords(ctx, convID, []harness.Record{fresh, first}); err == nil {
+		t.Fatalf("AppendRecords(batch repeating id %s) = nil, want an error", first.ID)
+	}
+
+	recs, err := s.ReadRecords(ctx, convID, "")
+	if err != nil {
+		t.Fatalf("ReadRecords: %v", err)
+	}
+	if len(recs) != 1 || recs[0].ID != first.ID {
+		t.Fatalf("log after rejected batch = %d records, want only %s (a rejected batch appends nothing)", len(recs), first.ID)
 	}
 }
 

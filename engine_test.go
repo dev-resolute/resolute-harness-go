@@ -1492,3 +1492,95 @@ func waitFor(t *testing.T, cond func() bool, failMsg string) {
 		}
 	}
 }
+
+// A submission outlives the deployment that admitted it. When its agent is
+// no longer registered, the run settles failed instead of calling a nil
+// Initialize and crashing the process on every restart.
+func TestSubmissionForRemovedAgentSettlesFailed(t *testing.T) {
+	t.Parallel()
+	store := memory.New()
+	provider := mock.New("mock")
+	_, sub := seededSubmission(t, store, "hello after redeploy")
+
+	cfg := engineConfig(provider, store, nil)
+	cfg.Agents = map[string]harness.AgentDefinition{"renamed": cfg.Agents["support"]}
+	rt := startRuntime(t, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	settled, err := rt.Wait(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if settled.Status != harness.SettledFailed || settled.ErrorCode != harness.SettledErrRunFailed {
+		t.Fatalf("settled = %+v, want failed with %s", settled, harness.SettledErrRunFailed)
+	}
+	if !strings.Contains(settled.Error, `unknown agent: "support"`) {
+		t.Fatalf("settled error = %q, want it to name the unknown agent", settled.Error)
+	}
+	if provider.Called() != 0 {
+		t.Fatalf("provider calls = %d, want 0", provider.Called())
+	}
+}
+
+// finalizeFailStore fails FinalizeSettlement a fixed number of times, the
+// store blip that leaves a row terminalizing after its outcome is known.
+type finalizeFailStore struct {
+	harness.Store
+	failures atomic.Int32
+}
+
+func (s *finalizeFailStore) FinalizeSettlement(ctx context.Context, submissionID string) error {
+	if s.failures.Add(-1) >= 0 {
+		return errors.New("store unavailable")
+	}
+	return s.Store.FinalizeSettlement(ctx, submissionID)
+}
+
+// A settlement that fails after its reservation must be completed by the
+// running process with the run's real outcome, not left terminalizing until
+// the next restart.
+func TestSettlementFailedAfterReserveIsRetried(t *testing.T) {
+	t.Parallel()
+	store := &finalizeFailStore{Store: memory.New()}
+	store.failures.Store(2)
+	provider := mock.New("mock")
+	provider.OnAny().RespondText("the answer").Add()
+	_, sub := seededSubmission(t, store, "hello")
+
+	rt := startRuntime(t, engineConfig(provider, store, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	settled, err := rt.Wait(ctx, sub.ID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if settled.Status != harness.SettledSucceeded {
+		t.Fatalf("settled = %+v, want succeeded", settled)
+	}
+	if n := len(settledRecords(t, rt, sub.ConversationID, sub.ID)); n != 1 {
+		t.Fatalf("settled records = %d, want exactly 1", n)
+	}
+	if provider.Called() != 1 {
+		t.Fatalf("provider calls = %d, want 1 (the run is not repeated)", provider.Called())
+	}
+}
+
+func TestDispatchRefusesAResultSchemaThatDoesNotCompile(t *testing.T) {
+	t.Parallel()
+	provider := mock.New("mock")
+	rt := startRuntime(t, engineConfig(provider, memory.New(), nil))
+
+	_, err := rt.Dispatch(context.Background(), harness.Dispatch{
+		Agent: "support", Instance: "acme",
+		Message: harness.DispatchMessage{Kind: harness.InboundUser, Body: "triage", ResultSchema: json.RawMessage(`{"type":"no-such-type"}`)},
+	})
+
+	if !errors.Is(err, harness.ErrInvalidDispatch) {
+		t.Fatalf("Dispatch with an invalid result schema error = %v, want ErrInvalidDispatch", err)
+	}
+	if provider.Called() != 0 {
+		t.Fatalf("provider calls = %d, want 0 (refused at admission)", provider.Called())
+	}
+}

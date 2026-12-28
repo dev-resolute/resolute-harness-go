@@ -53,9 +53,13 @@ type dispatchBody struct {
 	DispatchID      string          `json:"dispatchId,omitempty"`
 }
 
+// maxRequestBodyBytes bounds every request body the transport decodes.
+// Bodies carry text and a result schema; attachments travel by reference.
+const maxRequestBodyBytes = 8 << 20
+
 func (t *transport) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	var body dispatchBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("decode request body: %w", err))
 		return
 	}
@@ -184,7 +188,7 @@ func (t *transport) handleInject(pick func(*Runtime) injectFn) http.HandlerFunc 
 			Body    string `json:"body"`
 			Session string `json:"session,omitempty"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("decode request body: %w", err))
 			return
 		}

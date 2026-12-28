@@ -59,49 +59,15 @@ func (c *coordinator) wakeParent(ctx context.Context, child Submission, payload 
 	// synthesized one, and a re-wake must not double-author. The
 	// check-then-append idempotency relies on single-process wake
 	// serialization; multi-node duplicate-wake fencing is deferred (see
-	// docs/adr/0010-v1-scope-full-engine-semantics.md). The same
-	// check-then-append races expireWait's wait-expiry outcomes for the
-	// same CallID; as there, the eventual close is a store-level guarded
-	// append.
-	recs, err := c.rt.store.ReadRecords(ctx, parent.ConversationID, "")
-	if err != nil {
-		return fmt.Errorf("read parent records for wake: %w", err)
-	}
-	outcomeExists := false
-	for _, rec := range recs {
-		if rec.Kind != KindToolOutcome {
-			continue
-		}
-		var p ToolOutcomePayload
-		if err := rec.DecodePayload(&p); err != nil {
-			return fmt.Errorf("decode tool_outcome for wake: %w", err)
-		}
-		if p.CallID == child.ParentCallID {
-			outcomeExists = true
-			break
-		}
-	}
-	if !outcomeExists {
-		rec := Record{
-			RecordEnvelope: RecordEnvelope{
-				ID:             newULID(),
-				Kind:           KindToolOutcome,
-				ConversationID: parent.ConversationID,
-				Session:        parent.SessionKey.Session,
-				SubmissionID:   parent.ID,
-				Time:           time.Now(),
-			},
-			Payload: mustPayload(&ToolOutcomePayload{
-				CallID:   child.ParentCallID,
-				ToolName: "task",
-				IsError:  isError,
-				Content:  content,
-			}),
-		}
-		if err := c.rt.store.AppendRecords(ctx, parent.ConversationID, []Record{rec}); err != nil {
-			return fmt.Errorf("append wake outcome: %w", err)
-		}
-		c.rt.notifyAppend()
+	// docs/adr/0010-v1-scope-full-engine-semantics.md). outcomeMu closes
+	// the in-process race with expireWait's wait-expiry outcomes.
+	if err := c.appendWakeOutcome(ctx, parent, ToolOutcomePayload{
+		CallID:   child.ParentCallID,
+		ToolName: "task",
+		IsError:  isError,
+		Content:  content,
+	}); err != nil {
+		return err
 	}
 
 	// Requeue only when every child of the parent is settled. The settling
@@ -128,6 +94,45 @@ func (c *coordinator) wakeParent(ctx context.Context, child Submission, payload 
 	case c.rt.wake <- struct{}{}:
 	default:
 	}
+	return nil
+}
+
+// appendWakeOutcome appends the parent's tool_outcome for a spawned call
+// unless one already names the CallID.
+func (c *coordinator) appendWakeOutcome(ctx context.Context, parent Submission, outcome ToolOutcomePayload) error {
+	c.outcomeMu.Lock()
+	defer c.outcomeMu.Unlock()
+	recs, err := c.rt.store.ReadRecords(ctx, parent.ConversationID, "")
+	if err != nil {
+		return fmt.Errorf("read parent records for wake: %w", err)
+	}
+	for _, rec := range recs {
+		if rec.Kind != KindToolOutcome {
+			continue
+		}
+		var p ToolOutcomePayload
+		if err := rec.DecodePayload(&p); err != nil {
+			return fmt.Errorf("decode tool_outcome for wake: %w", err)
+		}
+		if p.CallID == outcome.CallID {
+			return nil
+		}
+	}
+	rec := Record{
+		RecordEnvelope: RecordEnvelope{
+			ID:             newULID(),
+			Kind:           KindToolOutcome,
+			ConversationID: parent.ConversationID,
+			Session:        parent.SessionKey.Session,
+			SubmissionID:   parent.ID,
+			Time:           time.Now(),
+		},
+		Payload: mustPayload(&outcome),
+	}
+	if err := c.rt.store.AppendRecords(ctx, parent.ConversationID, []Record{rec}); err != nil {
+		return fmt.Errorf("append wake outcome: %w", err)
+	}
+	c.rt.notifyAppend()
 	return nil
 }
 

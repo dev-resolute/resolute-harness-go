@@ -104,7 +104,7 @@ type SubmissionStore interface {
 	// ClaimSubmission atomically moves the submission queued→running,
 	// recording the attempt id, owner, and lease expiry, and incrementing
 	// AttemptCount. It returns ErrClaimLost when the submission is not
-	// queued. The claim consumes PendingResume: the returned row carries it
+	// queued, or ErrSubmissionNotFound when it does not exist. The claim consumes PendingResume: the returned row carries it
 	// (the drive branches Resume vs Prompt on it) while the stored row
 	// clears it. A resume claim (PendingResume set) does NOT increment
 	// AttemptCount: a resume re-drives a parked parent, not a failed
@@ -172,7 +172,9 @@ type ConversationStore interface {
 	// GetConversation returns the conversation for key, or
 	// ErrConversationNotFound.
 	GetConversation(ctx context.Context, key SessionKey) (Conversation, error)
-	// AppendRecords appends records to the conversation log in order.
+	// AppendRecords appends records to the conversation log in order. Record
+	// IDs are unique across the store: a batch that repeats an ID already
+	// appended fails and appends nothing.
 	AppendRecords(ctx context.Context, conversationID string, recs []Record) error
 	// ReadRecords returns records with IDs strictly greater than afterID in
 	// append order; afterID "" reads from the start.

@@ -126,6 +126,23 @@ type coordinator struct {
 	// (v1 single-process; multi-node fencing is deferred, ADR-0010).
 	runsMu sync.Mutex
 	runs   map[string]context.CancelCauseFunc
+
+	// outcomeMu serializes the check-then-append of a spawned call's
+	// tool_outcome between the settlement wake and wait expiry, so one call
+	// never gets two outcomes. In-process only: multi-node fencing is
+	// deferred (ADR-0010).
+	outcomeMu sync.Mutex
+
+	// unfinished holds settlements this process reserved but could not
+	// complete, keyed by submission ID and guarded by mu. The loop retries
+	// them with the run's real outcome; a restart would settle them
+	// indeterminate instead.
+	unfinished map[string]reservedSettlement
+}
+
+type reservedSettlement struct {
+	sub     Submission
+	payload SettledPayload
 }
 
 func operatorCancelPayload() SettledPayload {
@@ -148,6 +165,8 @@ func newCoordinator(rt *Runtime) *coordinator {
 		ownerID: newULID(),
 		active:  make(map[string]bool),
 		runs:    make(map[string]context.CancelCauseFunc),
+
+		unfinished: make(map[string]reservedSettlement),
 	}
 }
 
@@ -170,6 +189,7 @@ func (c *coordinator) loop(ctx context.Context) {
 			return
 		case <-c.rt.wake:
 		case <-ticker.C:
+			c.retrySettlements(ctx)
 			// The wait scans are O(waiting-parents × log-size) per run, so
 			// they fire on ticker cadence only — on every nudge they would
 			// serialize against run goroutines on single-connection stores
@@ -198,8 +218,8 @@ func (c *coordinator) reconcile(ctx context.Context) {
 		}
 	}
 
-	// Out-of-band operator cancellation settles queued/waiting rows before
-	// their canonical append. Repair a crash or store failure in that window
+	// Out-of-band cancellation (operator, orphan cascade, wait expiry)
+	// settles queued/waiting rows before their canonical append. Repair a crash or store failure in that window
 	// during startup, without requiring another Cancel call.
 	settled, err := c.rt.store.ListByStatus(ctx, StatusSettled)
 	if err != nil {
@@ -209,10 +229,10 @@ func (c *coordinator) reconcile(ctx context.Context) {
 		return
 	}
 	for _, sub := range settled {
-		if sub.LastError != operatorCancelMessage {
+		if !hasDurableCancellationReason(sub) {
 			continue
 		}
-		if err := c.settleCancelledSubmission(ctx, sub, operatorCancelPayload()); err != nil {
+		if err := c.settleCancelledSubmission(ctx, sub, cancelRequestedPayload(sub.LastError)); err != nil {
 			c.rt.logger.Error("reconcile cancelled settled submission", "submission", sub.ID, "error", err)
 		}
 	}
@@ -226,26 +246,13 @@ func (c *coordinator) finalizeInterrupted(ctx context.Context, sub Submission) e
 	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
 		return err
 	}
-	effective, err := c.appendSettledRecordOnce(ctx, sub, SettledPayload{
+	err := c.completeSettlement(ctx, sub, SettledPayload{
 		Status:    SettledFailed,
 		Error:     "process crashed during settlement; run outcome unknown",
 		ErrorCode: SettledErrIndeterminate,
 	})
 	if err != nil {
 		return err
-	}
-	if err := c.rt.store.FinalizeSettlement(ctx, sub.ID); err != nil {
-		return fmt.Errorf("finalize settlement: %w", err)
-	}
-	if sub.ParentSubmissionID != "" {
-		// Re-run the wake after finalization, as settle() does: a sibling
-		// settling concurrently may have seen this submission still
-		// terminalizing and skipped the requeue. Idempotent — the outcome
-		// record exists by now, and a duplicate ResumeSubmission loses its
-		// CAS.
-		if err := c.wakeParent(ctx, sub, effective); err != nil {
-			return fmt.Errorf("wake parent after finalize: %w", err)
-		}
 	}
 	c.rt.notifySettled()
 	return nil
@@ -356,6 +363,9 @@ func (c *coordinator) expireWait(ctx context.Context, sub Submission) error {
 	if err != nil {
 		return fmt.Errorf("list children for wait expiry: %w", err)
 	}
+	// Queued and waiting children: CancelSubmission settles the row outright,
+	// so no attempt will land their settled record.
+	var settledOutOfBand []Submission
 	for _, ch := range children {
 		if ch.Status == StatusSettled {
 			continue
@@ -364,58 +374,24 @@ func (c *coordinator) expireWait(ctx context.Context, sub Submission) error {
 		if err != nil && !errors.Is(err, ErrClaimLost) {
 			return fmt.Errorf("cancel child %s for wait expiry: %w", ch.ID, err)
 		}
-		if err == nil && wasRunning {
-			c.cancelLiveRun(ch.ID, errWaitExpired)
+		if err != nil {
+			continue
 		}
+		if wasRunning {
+			c.cancelLiveRun(ch.ID, errWaitExpired)
+			continue
+		}
+		settledOutOfBand = append(settledOutOfBand, ch)
 	}
 
-	pending, err := c.pendingSpawnedCalls(ctx, sub)
-	if err != nil {
+	if err := c.appendWaitExpiredOutcomes(ctx, sub); err != nil {
 		return err
 	}
-	if len(pending) > 0 {
-		// Re-check outcome existence immediately before appending: the
-		// natural wake (wakeParent) check-then-appends an outcome for the
-		// same CallID from another goroutine, so one can have landed since
-		// pendingSpawnedCalls read the log. This narrows the
-		// duplicate-outcome race window but does not close it — the
-		// eventual fix is a store-level guarded append (reject a second
-		// tool_outcome per CallID).
-		stillPending, err := c.pendingSpawnedCalls(ctx, sub)
-		if err != nil {
-			return err
-		}
-		open := make(map[string]bool, len(stillPending))
-		for _, callID := range stillPending {
-			open[callID] = true
-		}
-		outcomes := make([]Record, 0, len(pending))
-		for _, callID := range pending {
-			if !open[callID] {
-				continue // the wake landed this outcome concurrently
-			}
-			outcomes = append(outcomes, Record{
-				RecordEnvelope: RecordEnvelope{
-					ID:             newULID(),
-					Kind:           KindToolOutcome,
-					ConversationID: sub.ConversationID,
-					Session:        sub.SessionKey.Session,
-					SubmissionID:   sub.ID,
-					Time:           time.Now(),
-				},
-				Payload: mustPayload(&ToolOutcomePayload{
-					CallID:   callID,
-					ToolName: "task",
-					IsError:  true,
-					Content:  waitExpiredMessage,
-				}),
-			})
-		}
-		if len(outcomes) > 0 {
-			if err := c.rt.store.AppendRecords(ctx, sub.ConversationID, outcomes); err != nil {
-				return fmt.Errorf("append wait-expiry outcomes: %w", err)
-			}
-			c.rt.notifyAppend()
+	// After the wait-expired outcomes, so the wake inside each settlement
+	// finds its call answered and the parent is told the wait expired.
+	for _, ch := range settledOutOfBand {
+		if err := c.settleCancelledSubmission(ctx, ch, cancelRequestedPayload("parent wait expired")); err != nil {
+			c.rt.logger.Error("settle child cancelled by wait expiry", "child", ch.ID, "error", err)
 		}
 	}
 
@@ -430,6 +406,44 @@ func (c *coordinator) expireWait(ctx context.Context, sub Submission) error {
 	case c.rt.wake <- struct{}{}:
 	default:
 	}
+	return nil
+}
+
+// appendWaitExpiredOutcomes answers every spawned call of sub that has no
+// tool_outcome yet with the wait-expired error.
+func (c *coordinator) appendWaitExpiredOutcomes(ctx context.Context, sub Submission) error {
+	c.outcomeMu.Lock()
+	defer c.outcomeMu.Unlock()
+	pending, err := c.pendingSpawnedCalls(ctx, sub)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	outcomes := make([]Record, 0, len(pending))
+	for _, callID := range pending {
+		outcomes = append(outcomes, Record{
+			RecordEnvelope: RecordEnvelope{
+				ID:             newULID(),
+				Kind:           KindToolOutcome,
+				ConversationID: sub.ConversationID,
+				Session:        sub.SessionKey.Session,
+				SubmissionID:   sub.ID,
+				Time:           time.Now(),
+			},
+			Payload: mustPayload(&ToolOutcomePayload{
+				CallID:   callID,
+				ToolName: "task",
+				IsError:  true,
+				Content:  waitExpiredMessage,
+			}),
+		})
+	}
+	if err := c.rt.store.AppendRecords(ctx, sub.ConversationID, outcomes); err != nil {
+		return fmt.Errorf("append wait-expiry outcomes: %w", err)
+	}
+	c.rt.notifyAppend()
 	return nil
 }
 
@@ -658,7 +672,13 @@ func (c *coordinator) runSubmission(ctx context.Context, sub Submission) {
 		return
 	}
 
-	def := c.rt.agents[sub.SessionKey.Agent]
+	// Admission checks the agent name, but the row outlives the deployment
+	// that admitted it: the agent may have been removed or renamed since.
+	def, ok := c.rt.agents[sub.SessionKey.Agent]
+	if !ok {
+		settleEarlyFailure(fmt.Errorf("%w: %q", ErrUnknownAgent, sub.SessionKey.Agent))
+		return
+	}
 	cfg, err := def.Initialize(runCtx, sub.SessionKey.Instance, c.rt.env)
 	if err == nil {
 		err = cfg.validate()
@@ -908,10 +928,43 @@ func (c *coordinator) startHeartbeat(runCtx context.Context, sub Submission, can
 }
 
 func (c *coordinator) settleAndNotify(ctx context.Context, sub Submission, payload SettledPayload, logger *slog.Logger) {
-	if err := c.settle(ctx, sub, payload); err != nil {
+	reserved, err := c.settle(ctx, sub, payload)
+	if err != nil {
 		logger.Error("settle submission", "error", err)
+		if reserved {
+			c.mu.Lock()
+			c.unfinished[sub.ID] = reservedSettlement{sub: sub, payload: payload}
+			c.mu.Unlock()
+		}
 		return
 	}
+	c.announceSettled(ctx, sub, payload)
+}
+
+// retrySettlements completes the settlements this process reserved but could
+// not finish. Nothing else moves a terminalizing row while the process
+// lives, so without the retry Wait callers and a waiting parent would hang
+// until the next restart.
+func (c *coordinator) retrySettlements(ctx context.Context) {
+	c.mu.Lock()
+	pending := c.unfinished
+	c.unfinished = make(map[string]reservedSettlement)
+	c.mu.Unlock()
+	for id, s := range pending {
+		if err := c.completeSettlement(ctx, s.sub, s.payload); err != nil {
+			if ctx.Err() == nil {
+				c.rt.logger.Error("retry settlement", "submission", id, "error", err)
+			}
+			c.mu.Lock()
+			c.unfinished[id] = s
+			c.mu.Unlock()
+			continue
+		}
+		c.announceSettled(ctx, s.sub, s.payload)
+	}
+}
+
+func (c *coordinator) announceSettled(ctx context.Context, sub Submission, payload SettledPayload) {
 	c.rt.observe(SubmissionSettledEvent{Correlation: sub.correlation(), Payload: payload})
 	c.rt.notifySettled()
 	if c.rt.limits.OnParentTerminal == CancelChildren {
@@ -995,12 +1048,17 @@ func (c *coordinator) settleCancelledSubmission(ctx context.Context, sub Submiss
 	if err := c.reconcileSubmissionTurns(ctx, sub); err != nil {
 		return err
 	}
-	effective, err := c.appendSettledRecordOnce(ctx, sub, payload)
+	effective, appended, err := c.appendSettledRecordOnce(ctx, sub, payload)
 	if err != nil {
 		return err
 	}
-	c.rt.observe(SubmissionSettledEvent{Correlation: sub.correlation(), Payload: effective})
-	c.rt.notifySettled()
+	// A repair pass over an already-recorded settlement (startup, a repeated
+	// Cancel) must not announce it again. The cascade still runs: it is
+	// idempotent and may have been cut short by the crash being repaired.
+	if appended {
+		c.rt.observe(SubmissionSettledEvent{Correlation: sub.correlation(), Payload: effective})
+		c.rt.notifySettled()
+	}
 	if c.rt.limits.OnParentTerminal == CancelChildren {
 		c.cancelChildren(ctx, sub)
 	}
@@ -1032,8 +1090,9 @@ func (c *coordinator) driveAttempt(ctx context.Context, sub Submission, cfg Agen
 
 // settle runs two-phase settlement: reserve the terminal transition, land
 // the submission_settled record exactly once, then finalize. A crash between
-// the phases is resolved by startup reconciliation.
-func (c *coordinator) settle(ctx context.Context, sub Submission, payload SettledPayload) error {
+// the phases is resolved by startup reconciliation. reserved reports whether
+// the reservation landed, so a failure after it can be retried.
+func (c *coordinator) settle(ctx context.Context, sub Submission, payload SettledPayload) (reserved bool, err error) {
 	// Use a fresh context bound to the store, not the (possibly cancelled)
 	// run context: settlement must land once the outcome is known.
 	if ctx.Err() != nil {
@@ -1042,9 +1101,16 @@ func (c *coordinator) settle(ctx context.Context, sub Submission, payload Settle
 		defer cancel()
 	}
 	if err := c.rt.store.ReserveSettlement(ctx, sub.ID, sub.AttemptID); err != nil {
-		return fmt.Errorf("reserve settlement: %w", err)
+		return false, fmt.Errorf("reserve settlement: %w", err)
 	}
-	effective, err := c.appendSettledRecordOnce(ctx, sub, payload)
+	return true, c.completeSettlement(ctx, sub, payload)
+}
+
+// completeSettlement finishes a reserved settlement: it lands the settled
+// record once, finalizes, and wakes the parent. Every step is idempotent, so
+// it is safe to repeat after a partial failure.
+func (c *coordinator) completeSettlement(ctx context.Context, sub Submission, payload SettledPayload) error {
+	effective, _, err := c.appendSettledRecordOnce(ctx, sub, payload)
 	if err != nil {
 		return err
 	}
@@ -1072,19 +1138,20 @@ func (c *coordinator) settle(ctx context.Context, sub Submission, payload Settle
 // honoring an existing settled record's payload over the caller's (a
 // crash-recovery replay passes the indeterminate failure even when the
 // run's real outcome landed before the crash). It returns the effective
-// payload so the caller's post-finalize wake replays with the same one.
-func (c *coordinator) appendSettledRecordOnce(ctx context.Context, sub Submission, payload SettledPayload) (SettledPayload, error) {
+// payload so the caller's post-finalize wake replays with the same one, and
+// whether this call appended the record.
+func (c *coordinator) appendSettledRecordOnce(ctx context.Context, sub Submission, payload SettledPayload) (effective SettledPayload, appended bool, err error) {
 	recs, err := c.rt.store.ReadRecords(ctx, sub.ConversationID, "")
 	if err != nil {
-		return payload, fmt.Errorf("read records before settle: %w", err)
+		return payload, false, fmt.Errorf("read records before settle: %w", err)
 	}
-	effective := payload
+	effective = payload
 	found := false
 	for _, rec := range recs {
 		if rec.Kind == KindSubmissionSettled && rec.SubmissionID == sub.ID {
 			found = true
 			if err := rec.DecodePayload(&effective); err != nil {
-				return payload, fmt.Errorf("decode existing settled record: %w", err)
+				return payload, false, fmt.Errorf("decode existing settled record: %w", err)
 			}
 			break
 		}
@@ -1103,16 +1170,16 @@ func (c *coordinator) appendSettledRecordOnce(ctx context.Context, sub Submissio
 			Payload: mustPayload(&payload),
 		}
 		if err := c.rt.store.AppendRecords(ctx, sub.ConversationID, []Record{rec}); err != nil {
-			return payload, fmt.Errorf("append settled record: %w", err)
+			return payload, false, fmt.Errorf("append settled record: %w", err)
 		}
 		c.rt.notifyAppend()
 	}
 	if sub.ParentSubmissionID != "" {
 		if err := c.wakeParent(ctx, sub, effective); err != nil {
-			return payload, fmt.Errorf("wake parent: %w", err)
+			return payload, !found, fmt.Errorf("wake parent: %w", err)
 		}
 	}
-	return effective, nil
+	return effective, !found, nil
 }
 
 type openTurnState struct {
@@ -1621,7 +1688,9 @@ func (r *submissionRun) reconcileUnmatchedTurns(ctx context.Context) error {
 	for _, rec := range recs {
 		switch rec.Kind {
 		case KindTurnStarted:
-			if rec.TurnID != "" && !seen[rec.TurnID] {
+			// Another submission's open turn may be live: a queued submission
+			// can be cancelled while the session's head is mid-turn.
+			if rec.SubmissionID == r.sub.ID && rec.TurnID != "" && !seen[rec.TurnID] {
 				seen[rec.TurnID] = true
 				starts = append(starts, rec)
 			}
@@ -1919,7 +1988,12 @@ func (r *submissionRun) validateResultLoop(ctx context.Context, agent *pi.Agent)
 		if err := r.append(ctx, r.record(KindUserMessage, &UserMessagePayload{Body: corrective})); err != nil {
 			return err
 		}
-		if err := r.runPrompt(ctx, agent, pi.NewText("user", corrective)); err != nil {
+		// Through the recovery ladder, like the first prompt: a transient
+		// provider error on a corrective turn is retried, not settled failed.
+		err := r.runRecovered(ctx, agent, func(c context.Context, a *pi.Agent) error {
+			return r.runPrompt(c, a, pi.NewText("user", corrective))
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -2189,8 +2263,15 @@ func (p *interceptedProvider) Stream(ctx context.Context, req llm.LLMRequest) ll
 	done := make(chan llm.StreamResult, 1)
 	go func() {
 		defer close(done)
-		delivered := false
+		var res llm.StreamResult
+		ran := false
 		err := p.run.rt.intercept(ctx, OpInfo{Kind: OpTurn, Correlation: p.run.correlation()}, func(c context.Context) error {
+			if ran {
+				// The first call already forwarded its events; a second model
+				// call cannot be replayed into the same stream.
+				return errors.New("interceptor called next more than once for one model turn")
+			}
+			ran = true
 			es := p.inner.Stream(c, req)
 			var usage *pi.Usage
 			var budgetErr *budgetError
@@ -2212,26 +2293,28 @@ func (p *interceptedProvider) Stream(ctx context.Context, req llm.LLMRequest) ll
 						continue
 					}
 				}
-				events <- ev
+				// Keep draining the inner stream when the consumer is gone.
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+				}
 			}
-			res := <-es.Done
+			res = <-es.Done
 			if err := p.run.accountModelCall(usage); err != nil && budgetErr == nil {
 				budgetErr = err
 			}
 			if budgetErr != nil {
 				res.Err = budgetErr
 			}
-			close(events)
-			delivered = true
-			done <- res
 			return res.Err
 		})
-		if !delivered {
-			// The chain aborted before (or instead of) running the model
-			// call; surface the abort as the stream outcome.
-			close(events)
-			done <- llm.StreamResult{Err: err}
+		// The chain's error is the stream outcome: an abort before the model
+		// call, or an interceptor's own failure after it.
+		if err != nil {
+			res.Err = err
 		}
+		close(events)
+		done <- res
 	}()
 	return llm.NewEventStream(events, done)
 }

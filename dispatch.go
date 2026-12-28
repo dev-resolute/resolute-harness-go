@@ -79,6 +79,13 @@ func (m DispatchMessage) Validate() error {
 	if m.Body == "" {
 		return fmt.Errorf("%w: body is required", ErrInvalidDispatch)
 	}
+	// A schema that does not compile can never be satisfied: refuse it here
+	// instead of spending the whole run and every corrective turn on it.
+	if len(m.ResultSchema) > 0 {
+		if _, err := compileSchema(m.ResultSchema); err != nil {
+			return fmt.Errorf("%w: result schema: %v", ErrInvalidDispatch, err)
+		}
+	}
 	return nil
 }
 
