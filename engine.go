@@ -1381,6 +1381,7 @@ func (r *submissionRun) appendTurnEnd(ctx context.Context, event pi.TurnEndEvent
 	r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: event.Turn})
 	rec := r.record(KindTurnEnded, &TurnEndedPayload{
 		Turn: event.Turn, Usage: event.Usage, Provider: event.Provider, Model: event.Model, StopReason: event.StopReason,
+		ThinkingSent: event.ThinkingSent,
 	})
 	r.mu.Lock()
 	if r.openTurn == nil {
