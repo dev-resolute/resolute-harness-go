@@ -1379,10 +1379,14 @@ func (r *submissionRun) appendTurnEnd(ctx context.Context, event pi.TurnEndEvent
 		return err
 	}
 	r.rt.observe(TurnEndedEvent{Correlation: r.correlation(), Turn: event.Turn})
-	rec := r.record(KindTurnEnded, &TurnEndedPayload{
+	ended := &TurnEndedPayload{
 		Turn: event.Turn, Usage: event.Usage, Provider: event.Provider, Model: event.Model, StopReason: event.StopReason,
-		ThinkingSent: event.ThinkingSent,
-	})
+	}
+	// Only a message that ended says what its request carried.
+	if event.StopReason != llm.StopReasonUnknown {
+		ended.ThinkingSent = &event.ThinkingSent
+	}
+	rec := r.record(KindTurnEnded, ended)
 	r.mu.Lock()
 	if r.openTurn == nil {
 		r.mu.Unlock()
