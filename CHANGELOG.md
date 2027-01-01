@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.1] - 2027-01-01
+
+### Changed
+
+- **A turn's end says when no thinking control was sent.**
+  `TurnEndedPayload.ThinkingSent` is now a `*string`. A turn whose message
+  ended always records `thinkingSent`, empty when the request carried none
+  (the model takes none, or thinking is off), so a reader can tell that from
+  a record that does not say. It stays absent when the provider call failed.
+  0.9.0 left it out in both cases.
+
 ## [0.9.0] - 2027-01-01
 
 ### Added

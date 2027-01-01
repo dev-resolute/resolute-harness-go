@@ -159,9 +159,12 @@ type TurnEndedPayload struct {
 	StopReason llm.StopReason `json:"stopReason,omitempty"`
 	Usage      *pi.Usage      `json:"usage,omitempty"`
 	// ThinkingSent is the thinking control the provider was sent on this
-	// turn, in its own words ("low", "4000 tokens", "on"). It can differ from
-	// AgentRuntimeConfig.Thinking, which a provider fits to the model.
-	ThinkingSent string `json:"thinkingSent,omitempty"`
+	// turn, in its own words ("low", "4000 tokens", "on"), and empty when the
+	// request carried none: the model takes none, or thinking is off. It can
+	// differ from AgentRuntimeConfig.Thinking, which a provider fits to the
+	// model. Nil when the turn's message did not end, and in records written
+	// before 0.9.0.
+	ThinkingSent *string `json:"thinkingSent,omitempty"`
 }
 
 // ToolOutcomePayload is the payload of a tool_outcome record. It carries the

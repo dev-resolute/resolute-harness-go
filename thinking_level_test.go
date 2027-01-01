@@ -111,7 +111,44 @@ func TestTurnEndRecordsTheThinkingTheProviderSent(t *testing.T) {
 	if len(ends) != 1 {
 		t.Fatalf("turn_ended records = %d, want 1", len(ends))
 	}
-	if got := ends[0].payload.ThinkingSent; got != "high" {
-		t.Errorf("turn_ended thinkingSent = %q, want %q", got, "high")
+	if got := ends[0].payload.ThinkingSent; got == nil || *got != "high" {
+		t.Errorf("turn_ended thinkingSent = %v, want %q", got, "high")
+	}
+}
+
+func TestTurnEndRecordsThatNoThinkingWasSent(t *testing.T) {
+	t.Parallel()
+	// given an agent asked to think at high, on a model that takes no thinking control
+	rt := startRuntime(t, harness.Config{
+		Agents: map[string]harness.AgentDefinition{
+			"support": {Initialize: func(context.Context, harness.InstanceID, harness.Env) (harness.AgentRuntimeConfig, error) {
+				return harness.AgentRuntimeConfig{
+					Model:         "mock/test-model",
+					ContextWindow: 8_000,
+					Providers: []llm.LLMProvider{&telemetryProvider{respond: func(_ int, emit func(llm.LLMEvent) error) ([]llm.Message, error) {
+						return telemetryTextMessage("done"), emit(llm.MessageEndEvent{StopReason: llm.StopReasonStop})
+					}}},
+					Thinking: llm.ThinkingHigh,
+				}, nil
+			}},
+		},
+		Store:         memory.New(),
+		ClaimInterval: 20 * time.Millisecond,
+		LeaseDuration: 2 * time.Second,
+	})
+
+	// when one submission settles
+	res, settled, recs := dispatchTelemetryPrompt(t, rt, harness.UserMessage("think hard"))
+	if settled.Status != harness.SettledSucceeded {
+		t.Fatalf("settled = %+v, want succeeded", settled)
+	}
+
+	// then its turn's end says none was sent, which is not the same as not saying
+	ends := durableTurnEnds(t, recs, res.SubmissionID)
+	if len(ends) != 1 {
+		t.Fatalf("turn_ended records = %d, want 1", len(ends))
+	}
+	if got := ends[0].payload.ThinkingSent; got == nil || *got != "" {
+		t.Errorf("turn_ended thinkingSent = %v, want an empty value that is present", got)
 	}
 }
