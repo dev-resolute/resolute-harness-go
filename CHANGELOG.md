@@ -1,6 +1,23 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.0] - 2027-01-01
+
+### Added
+
+- **A turn's end records the thinking control the provider was sent.**
+  `TurnEndedPayload.ThinkingSent` (`thinkingSent` in the record) is what the
+  provider reports: a level (`low`), a token budget (`4000 tokens`) or a
+  switch (`on`, `off`). It can differ from `AgentRuntimeConfig.Thinking`,
+  which a provider fits to the model. It is absent when the request carried
+  none or the call failed.
+
+### Changed
+
+- Requires `resolute-llm-go` v0.17.0 and `resolute-agent-core-go` v0.15.0.
+
+## [0.8.1] - 2026-12-28
+
+> This section also holds what was released as 0.8.0.
 
 > Needs the llm-go release that adds `llm.CauseOf`; the dependency is not
 > bumped yet.
